@@ -1,0 +1,281 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		10000001 /* TestHostApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000001 /* TestHostApp.swift */; };
+		10000002 /* StoreKitSessionIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000002 /* StoreKitSessionIntegrationTests.swift */; };
+		10000003 /* AppActorTestProducts.storekit in Resources */ = {isa = PBXBuildFile; fileRef = 20000003 /* AppActorTestProducts.storekit */; };
+		10000004 /* SKTestDoubles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000004 /* SKTestDoubles.swift */; };
+		10000005 /* AppActor in Frameworks */ = {isa = PBXBuildFile; productRef = A1000002 /* AppActor */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		40000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 80000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 50000001;
+			remoteInfo = TestHostApp;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		20000001 /* TestHostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestHostApp.swift; sourceTree = "<group>"; };
+		20000002 /* StoreKitSessionIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreKitSessionIntegrationTests.swift; sourceTree = "<group>"; };
+		20000003 /* AppActorTestProducts.storekit */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = AppActorTestProducts.storekit; sourceTree = "<group>"; };
+		20000004 /* SKTestDoubles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SKTestDoubles.swift; sourceTree = "<group>"; };
+		20000010 /* TestHostApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TestHostApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		20000011 /* StoreKitIntegrationTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = StoreKitIntegrationTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		60000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		60000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				10000005 /* AppActor in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		30000001 = {
+			isa = PBXGroup;
+			children = (
+				30000002 /* TestHostApp */,
+				30000003 /* StoreKitIntegrationTests */,
+				30000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		30000002 /* TestHostApp */ = {
+			isa = PBXGroup;
+			children = (
+				20000001 /* TestHostApp.swift */,
+			);
+			path = TestHostApp;
+			sourceTree = "<group>";
+		};
+		30000003 /* StoreKitIntegrationTests */ = {
+			isa = PBXGroup;
+			children = (
+				20000002 /* StoreKitSessionIntegrationTests.swift */,
+				20000004 /* SKTestDoubles.swift */,
+				20000003 /* AppActorTestProducts.storekit */,
+			);
+			path = StoreKitIntegrationTests;
+			sourceTree = "<group>";
+		};
+		30000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				20000010 /* TestHostApp.app */,
+				20000011 /* StoreKitIntegrationTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		50000001 /* TestHostApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 70000002 /* Build configuration list for PBXNativeTarget "TestHostApp" */;
+			buildPhases = (
+				60000001 /* Sources */,
+				60000002 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TestHostApp;
+			productName = TestHostApp;
+			productReference = 20000010 /* TestHostApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+		50000002 /* StoreKitIntegrationTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 70000003 /* Build configuration list for PBXNativeTarget "StoreKitIntegrationTests" */;
+			buildPhases = (
+				60000003 /* Sources */,
+				60000004 /* Frameworks */,
+				60000005 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				40000002 /* PBXTargetDependency */,
+			);
+			name = StoreKitIntegrationTests;
+			packageProductDependencies = (
+				A1000002 /* AppActor */,
+			);
+			productName = StoreKitIntegrationTests;
+			productReference = 20000011 /* StoreKitIntegrationTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		80000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 70000001 /* Build configuration list for PBXProject "StoreKitTestHost" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 30000001;
+			packageReferences = (
+				A1000001 /* XCLocalSwiftPackageReference "../.." */,
+			);
+			productRefGroup = 30000004 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				50000001 /* TestHostApp */,
+				50000002 /* StoreKitIntegrationTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		60000005 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				10000003 /* AppActorTestProducts.storekit in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		60000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				10000001 /* TestHostApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		60000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				10000002 /* StoreKitSessionIntegrationTests.swift in Sources */,
+				10000004 /* SKTestDoubles.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		40000002 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 50000001 /* TestHostApp */;
+			targetProxy = 40000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		90000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGN_IDENTITY = "-";
+				ENABLE_TESTABILITY = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.9;
+			};
+			name = Debug;
+		};
+		90000002 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.appactor.storekit.testhost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		90000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.appactor.storekit.testhost.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/TestHostApp.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/TestHostApp";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		70000001 /* Build configuration list for PBXProject "StoreKitTestHost" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				90000001 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		70000002 /* Build configuration list for PBXNativeTarget "TestHostApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				90000002 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		70000003 /* Build configuration list for PBXNativeTarget "StoreKitIntegrationTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				90000003 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A1000001 /* XCLocalSwiftPackageReference "../.." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A1000002 /* AppActor */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AppActor;
+		};
+/* End XCSwiftPackageProductDependency section */
+
+	};
+	rootObject = 80000001 /* Project object */;
+}

@@ -1,0 +1,29 @@
+{
+  "calls": [
+    {
+      "method": "set_email",
+      "payload": {
+        "email": null
+      }
+    },
+    {
+      "method": "set_display_name",
+      "payload": {
+        "display_name": null
+      }
+    },
+    {
+      "method": "set_phone_number",
+      "payload": {
+        "phone_number": null
+      }
+    }
+  ],
+  "errors": [
+    {
+      "method": "unknown_fixture_method",
+      "payload": {},
+      "code": 1003
+    }
+  ]
+}

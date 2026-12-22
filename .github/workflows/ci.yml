@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Check Swift 6 toolchain
+        run: swift --version | grep 'Swift version 6\.'
+      - name: Compile both SDK modules in Swift 6 language mode
+        run: swift build -Xswiftc -swift-version -Xswiftc 6
+      - name: Run AppActorTests and AppActorPluginTests with complete concurrency checking
+        env:
+          RUN_LIVE_TESTS: "0"
+        run: swift test -Xswiftc -strict-concurrency=complete --skip PaymentLive
