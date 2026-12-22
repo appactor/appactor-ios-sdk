@@ -21,17 +21,19 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ### Swift Package Manager
 
+Install AppActor with Swift Package Manager (SPM). In Xcode, choose **File → Add Package Dependencies…**, enter
+`https://github.com/appactor/appactor-ios-sdk.git`, and add the `AppActor` product to your app target.
+The `AppActorPlugin` product is for cross-platform bridges and includes the core SDK.
+
+For a Swift package, add the dependency to `Package.swift`:
+
 ```swift
 dependencies: [
     .package(url: "https://github.com/appactor/appactor-ios-sdk.git", from: "0.0.1")
 ]
 ```
 
-### CocoaPods
-
-```ruby
-pod 'AppActor', :git => 'https://github.com/appactor/appactor-ios-sdk.git', :tag => '0.0.1'
-```
+Add `.product(name: "AppActor", package: "appactor-ios-sdk")` to your target's dependencies.
 
 ## Configuration
 
