@@ -1,9 +1,6 @@
 # Changelog
 
-## Unreleased
-
-Distribute AppActor and AppActorPlugin exclusively through Swift Package Manager.
-
 ## 0.0.1
 
-Initial release. iOS SDK for AppActor subscriptions, purchases and entitlements in Swift.
+Initial Swift release for AppActor subscriptions, purchases and entitlements.
+Swift Package Manager provides the AppActor library for native apps and AppActorPlugin for cross-platform bridges.
