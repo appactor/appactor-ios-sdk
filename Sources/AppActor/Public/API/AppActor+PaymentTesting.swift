@@ -53,9 +53,9 @@ extension AppActor {
         let storeKitFetcher = silentSyncFetcher ?? AppActorStoreKitSilentSyncFetcher()
         // Tests skip bootstrap, so eagerly establish the local identity now.
         let previousAppUserId = storage.currentAppUserId
-        let resolvedAppUserId = storage.resolveAppUserId(explicit: config.appUserId)
-        let freshlyMintedAnonymousId: String? = (resolvedAppUserId != previousAppUserId && storage.isCurrentAppUserIdAnonymous)
-            ? resolvedAppUserId
+        let resolvedAppUserId = storage.resolveAppUserIdWithOrigin(explicit: config.appUserId)
+        let freshlyMintedAnonymousId: String? = resolvedAppUserId.didMintAnonymous
+            ? resolvedAppUserId.appUserId
             : nil
         let seededInstallId = AppActorIntegrationContextManager.seedCachedInstallId(in: storage)
         AppActorPaymentContext._integrationInstallId = seededInstallId

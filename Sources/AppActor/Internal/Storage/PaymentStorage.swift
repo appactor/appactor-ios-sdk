@@ -238,14 +238,20 @@ extension AppActorPaymentStorage {
     /// a new `appAccountToken`: the server never had that user.
     @discardableResult
     func ensureAppUserId() -> String {
+        ensureAppUserIdWithOrigin().appUserId
+    }
+
+    /// Ensures an `app_user_id` exists and reports whether the SDK minted a brand-new anonymous UUID.
+    @discardableResult
+    func ensureAppUserIdWithOrigin() -> (appUserId: String, didMintAnonymous: Bool) {
         guard let existing = currentAppUserId else {
-            return generateAnonymousAppUserId()
+            return (generateAnonymousAppUserId(), true)
         }
         guard AppActorPaymentValidation.isValidAppUserId(existing) else {
             clearAppAccountToken()
-            return generateAnonymousAppUserId()
+            return (generateAnonymousAppUserId(), true)
         }
-        return existing
+        return (existing, false)
     }
 
     /// Resolves the canonical local app user ID for the session.
@@ -256,22 +262,29 @@ extension AppActorPaymentStorage {
     /// in: the stored anonymous ID or a new one, never the last signed-in user's.
     @discardableResult
     func resolveAppUserId(explicit explicitAppUserId: String?) -> String {
+        resolveAppUserIdWithOrigin(explicit: explicitAppUserId).appUserId
+    }
+
+    /// Resolves the canonical local app user ID and reports whether the SDK itself minted a new anonymous UUID.
+    /// Caller-supplied IDs are never marked as freshly minted even if prefixed with `appactor-anon-`.
+    @discardableResult
+    func resolveAppUserIdWithOrigin(explicit explicitAppUserId: String?) -> (appUserId: String, didMintAnonymous: Bool) {
         if let explicitAppUserId, AppActorPaymentValidation.isPlaceholderAppUserId(explicitAppUserId) {
             Log.identity.warn("appUserId '\(explicitAppUserId)' is a placeholder the server rejects; using an anonymous ID")
             if isCurrentAppUserIdAnonymous, let current = currentAppUserId {
-                return current
+                return (current, false)
             }
             clearAppAccountToken()
-            return generateAnonymousAppUserId()
+            return (generateAnonymousAppUserId(), true)
         }
         if let explicitAppUserId, !AppActorPaymentValidation.isBlank(explicitAppUserId) {
             if currentAppUserId != explicitAppUserId {
                 clearAppAccountToken()
             }
             setAppUserId(explicitAppUserId)
-            return explicitAppUserId
+            return (explicitAppUserId, false)
         }
-        return ensureAppUserId()
+        return ensureAppUserIdWithOrigin()
     }
 
     /// Overwrites the stored `app_user_id`.

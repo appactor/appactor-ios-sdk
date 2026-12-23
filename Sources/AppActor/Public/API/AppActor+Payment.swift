@@ -230,9 +230,9 @@ extension AppActor {
         // Establish the canonical local identity synchronously so configure()
         // returns with appUserId/isAnonymous immediately usable.
         let previousAppUserId = storage.currentAppUserId
-        let resolvedAppUserId = storage.resolveAppUserId(explicit: config.appUserId)
-        let freshlyMintedAnonymousId: String? = (resolvedAppUserId != previousAppUserId && storage.isCurrentAppUserIdAnonymous)
-            ? resolvedAppUserId
+        let resolvedAppUserId = storage.resolveAppUserIdWithOrigin(explicit: config.appUserId)
+        let freshlyMintedAnonymousId: String? = resolvedAppUserId.didMintAnonymous
+            ? resolvedAppUserId.appUserId
             : nil
         let integrationQueueDir = directory ?? AppActorAtomicJSONQueueStore.defaultDirectory
         let seededInstallId = AppActorIntegrationContextManager.seedCachedInstallId(in: storage)

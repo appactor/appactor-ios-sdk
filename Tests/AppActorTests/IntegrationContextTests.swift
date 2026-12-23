@@ -1241,4 +1241,413 @@ final class IntegrationContextTests: XCTestCase {
         let remainingAfterLogoutFail = try await manager.pendingQueueSnapshot()
         XCTAssertEqual(remainingAfterLogoutFail.map(\.command.operationId), ["op_narrow_keep"])
     }
+
+    // MARK: 10. Blok 5B Wave 2 Fixes
+
+    func testOfflineDenySupersedesQueuedGrantAndKeepsDenialOnGrantConflict() async throws {
+        let client = MockPaymentClient()
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_w2_deny_supersedes",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore()
+        )
+
+        // Seed an active session (server starts with unknown v0).
+        try await manager.setConsent(
+            purpose: .advertising, decision: .granted,
+            appUserId: "u_deny", isAnonymous: false, isCurrent: { true }
+        )
+        let meta0 = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(meta0.installId)
+        let sessionId = try XCTUnwrap(meta0.activeSession?.sessionId)
+        let serverVersion = meta0.consents["advertising"]?.version ?? 0
+
+        // Offline setConsent(.granted) fails with network error and stays queued.
+        client.postIntegrationContextHandler = { _, _, _ in
+            throw AppActorError.networkError(URLError(.notConnectedToInternet))
+        }
+        try? await manager.setConsent(
+            purpose: .advertising, decision: .granted,
+            appUserId: "u_deny", isAnonymous: false, isCurrent: { true }
+        )
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_deny", installId: installId, sessionId: sessionId, environment: .production,
+            isNarrowing: false, purpose: "advertising",
+            command: .setIdentifier(
+                operationId: "op_queued_ad_id", scopeKind: "user", scopeId: nil,
+                key: "meta_fbc", value: "fbc_stale", clientSeq: 9,
+                expectedConsentVersion: serverVersion, expectedServerVersion: nil,
+                observedAt: "2026-12-23T00:00:00.000Z"
+            )
+        ))
+        let initialQueued = try await manager.pendingQueueSnapshot()
+        XCTAssertEqual(initialQueued.count, 2)
+
+        // Subsequent setConsent(.denied) removes the queued grant AND queued set_identifier,
+        // and sends denied using the authoritative server version.
+        client.postIntegrationContextHandler = { userId, req, _ in
+            let cmd = req.commands[0]
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: [IntegrationContextItemResultDTO(
+                    operationId: cmd.operationId, kind: "set_consent", scopeKind: "user", scopeId: userId,
+                    key: nil, purpose: "advertising", clientSeq: nil, version: serverVersion + 1,
+                    currentServerVersion: nil, currentConsentVersion: nil,
+                    status: "conflict", reason: "consent_version_conflict",
+                    currentConsent: IntegrationConsentSnapshotDTO(
+                        purpose: "advertising", decision: "granted", policyVersion: "id-p1", version: serverVersion + 1
+                    )
+                )]
+            )
+        }
+        let callsBeforeDeny = client.postIntegrationContextCalls.count
+        do {
+            try await manager.setConsent(
+                purpose: .advertising, decision: .denied,
+                appUserId: "u_deny", isAnonymous: false, isCurrent: { true }
+            )
+            XCTFail("Expected CONSENT_VERSION_CONFLICT")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_VERSION_CONFLICT")
+        }
+
+        let sentAfterDeny = client.postIntegrationContextCalls.dropFirst(callsBeforeDeny)
+        XCTAssertEqual(sentAfterDeny.count, 1)
+        guard case let .setConsent(_, purpose, decision, _, expectedVersion) = sentAfterDeny[sentAfterDeny.startIndex].request.commands[0] else {
+            return XCTFail("Expected set_consent command")
+        }
+        XCTAssertEqual(purpose, "advertising")
+        XCTAssertEqual(decision, "denied")
+        XCTAssertEqual(expectedVersion, serverVersion)
+        let queueAfterDeny = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queueAfterDeny.isEmpty)
+
+        // Local denial remains enforced even though conflict returned currentConsent.decision == "granted".
+        let metaAfterConflict = await manager.currentMetadataSnapshot()
+        XCTAssertTrue(metaAfterConflict.locallyDeniedPurposes.contains("advertising"))
+        do {
+            try await manager.setIdentifiers(
+                [.metaFbc: "fbc_blocked"], appUserId: "u_deny", isAnonymous: false, isCurrent: { true }
+            )
+            XCTFail("Expected CONSENT_DENIED")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_DENIED")
+        }
+    }
+
+    func testOfflineClearSupersedesQueuedSetIdentifierForSameKey() async throws {
+        let client = MockPaymentClient()
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_w2_clear_supersedes",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore()
+        )
+
+        try await manager.setConsent(
+            purpose: .attribution, decision: .granted,
+            appUserId: "u_clr", isAnonymous: false, isCurrent: { true }
+        )
+
+        // Queue set_identifier offline.
+        client.postIntegrationContextHandler = { _, _, _ in
+            throw AppActorError.networkError(URLError(.notConnectedToInternet))
+        }
+        try? await manager.setIdentifiers(
+            [.appsFlyerId: "af_old_never_upload"], appUserId: "u_clr", isAnonymous: false, isCurrent: { true }
+        )
+        let queuedAfterSet = try await manager.pendingQueueSnapshot()
+        XCTAssertEqual(queuedAfterSet.count, 1)
+
+        // Call clearIdentifier while offline; queued set_identifier must be removed immediately.
+        try? await manager.clearIdentifier(.appsFlyerId, appUserId: "u_clr", isAnonymous: false, isCurrent: { true })
+        let queued = try await manager.pendingQueueSnapshot()
+        XCTAssertEqual(queued.count, 1)
+        if case .clearIdentifier = queued[0].command {
+            // expected
+        } else {
+            return XCTFail("Expected clear_identifier only in queue")
+        }
+
+        // Come back online and trigger another clearIdentifier: old value must never be uploaded.
+        let callsBeforeOnline = client.postIntegrationContextCalls.count
+        client.postIntegrationContextHandler = nil
+        try await manager.clearIdentifier(.appsFlyerId, appUserId: "u_clr", isAnonymous: false, isCurrent: { true })
+        let sentCommands = client.postIntegrationContextCalls.dropFirst(callsBeforeOnline).flatMap(\.request.commands)
+        XCTAssertFalse(sentCommands.contains {
+            if case let .setIdentifier(_, _, _, key, value, _, _, _, _) = $0 {
+                return key == "appsflyer_id" && value == "af_old_never_upload"
+            }
+            return false
+        })
+        XCTAssertTrue(sentCommands.contains {
+            if case let .clearIdentifier(_, _, _, key, _, _) = $0 {
+                return key == "appsflyer_id"
+            }
+            return false
+        })
+    }
+
+    func testCollectDeviceIdentifiersNeverPersistsIDFAAndDropsLegacyQueuedIDFAWhenIneligible() async throws {
+        let client = MockPaymentClient()
+        let queueCrypto = TestQueueCrypto()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let validIDFA = "11111111-2222-4333-8444-555555555555"
+        let validIDFV = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+        let idfaBox = OSAllocatedUnfairLock<String?>(initialState: validIDFA)
+
+        struct DynamicDeviceProvider: AppActorDeviceIdentifierProvider {
+            let idfaBox: OSAllocatedUnfairLock<String?>
+            let idfv: String?
+            func trackingAuthorizedIDFA() async -> String? { idfaBox.withLock { $0 } }
+            func vendorIDFV() async -> String? { idfv }
+        }
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_w2_idfa_live",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: queueCrypto,
+            queueBlobStore: queueStore,
+            deviceIdentifierProvider: DynamicDeviceProvider(idfaBox: idfaBox, idfv: validIDFV)
+        )
+
+        try await manager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u_idfa", isAnonymous: false, isCurrent: { true })
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_idfa", isAnonymous: false, isCurrent: { true })
+
+        // Fail live send with network error: idfa must NOT be persisted in the encrypted queue.
+        client.postIntegrationContextHandler = { _, _, _ in
+            throw AppActorError.networkError(URLError(.notConnectedToInternet))
+        }
+        do {
+            try await manager.collectDeviceIdentifiers(appUserId: "u_idfa", isAnonymous: false, isCurrent: { true })
+            XCTFail("Expected network error")
+        } catch let error as AppActorError {
+            XCTAssertTrue(error.isTransient)
+        }
+
+        let queuedAfterFailure = try await manager.pendingQueueSnapshot()
+        XCTAssertFalse(queuedAfterFailure.contains {
+            if case let .setIdentifier(_, _, _, key, _, _, _, _, _) = $0.command { return key == "idfa" }
+            return false
+        })
+        XCTAssertTrue(queuedAfterFailure.contains {
+            if case let .setIdentifier(_, _, _, key, _, _, _, _, _) = $0.command { return key == "idfv" }
+            return false
+        })
+
+        // Simulate a legacy queued idfa written directly into queueBlobStore; ineligible ATT must drop it on flush.
+        let meta = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(meta.installId)
+        let sessionId = try XCTUnwrap(meta.activeSession?.sessionId)
+        let legacyEntry = PendingIntegrationCommand(
+            userId: "u_idfa", installId: installId, sessionId: sessionId, environment: .production,
+            isNarrowing: false, purpose: "advertising",
+            command: .setIdentifier(
+                operationId: "op_legacy_idfa", scopeKind: "install", scopeId: installId,
+                key: "idfa", value: validIDFA, clientSeq: 99,
+                expectedConsentVersion: 1, expectedServerVersion: nil,
+                observedAt: "2026-12-23T00:00:00.000Z"
+            )
+        )
+        let projectScope = AppActorCacheResource.apiKeyHash("pk_test_w2_idfa_live")
+        let sealedLegacy = try XCTUnwrap(queueCrypto.seal(JSONEncoder().encode([legacyEntry]), cacheKey: "integration-queue-v1:\(projectScope)"))
+        try queueStore.write(sealedLegacy)
+
+        idfaBox.withLock { $0 = nil }
+        client.postIntegrationContextHandler = nil
+        let callsBeforeFlush = client.postIntegrationContextCalls.count
+        try await manager.collectDeviceIdentifiers(appUserId: "u_idfa", isAnonymous: false, isCurrent: { true })
+        let sentDuringFlush = client.postIntegrationContextCalls.dropFirst(callsBeforeFlush).flatMap(\.request.commands)
+        XCTAssertFalse(sentDuringFlush.contains { $0.operationId == "op_legacy_idfa" })
+        let queueAfterFlush = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queueAfterFlush.isEmpty)
+    }
+
+    func testCallerSuppliedAnonPrefixedIdInConfigureDoesNotBootstrapCustomerOn404() async throws {
+        let client = MockPaymentClient()
+        let storage = InMemoryPaymentStorage()
+        client.createIntegrationSessionHandler = { _, _ in
+            throw AppActorError.serverError(
+                httpStatus: 404, code: "NOT_FOUND", message: "Not found",
+                details: nil, requestId: "r_caller_anon", isSignatureVerified: true
+            )
+        }
+
+        let config = AppActorPaymentConfiguration(apiKey: "pk_test_w2_caller_anon", appUserId: "appactor-anon-custom")
+        AppActor.shared.configureForTesting(
+            config: config, client: client, storage: storage,
+            integrationProofStore: InMemoryProofStore(),
+            integrationQueueStore: InMemoryIntegrationQueueBlobStore()
+        )
+        do {
+            try await AppActor.shared.setIntegrationConsent(.attribution, decision: .granted)
+            XCTFail("Expected 404")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.httpStatus, 404)
+        }
+        XCTAssertEqual(client.getCustomerCalls.count, 0)
+    }
+
+    func testLogoutKeychainWriteAndQueueDecryptFailuresPreserveNarrowingStateAndCiphertext() async throws {
+        let client = MockPaymentClient()
+        let proofStore = InMemoryProofStore()
+        let queueCrypto = TestQueueCrypto()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_w2_logout_preserve",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: proofStore,
+            queueCrypto: queueCrypto,
+            queueBlobStore: queueStore
+        )
+
+        // Establish user_1 narrowing session + queued clear.
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_log_1", isAnonymous: false, isCurrent: { true })
+        let meta1 = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(meta1.installId)
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_log_1", installId: installId, sessionId: meta1.activeSession?.sessionId,
+            environment: .production, isNarrowing: false, purpose: "attribution",
+            command: .clearIdentifier(
+                operationId: "op_narrow_u1", scopeKind: "install", scopeId: installId,
+                key: "appsflyer_id", clientSeq: 10, observedAt: "2026-12-23T00:00:00.000Z"
+            )
+        ))
+        await manager.handleLogout(appUserId: "u_log_1")
+        let logoutMeta1 = await manager.currentMetadataSnapshot()
+        let narrowingMeta1 = try XCTUnwrap(logoutMeta1.narrowingSession)
+        let projectScope = AppActorCacheResource.apiKeyHash("pk_test_w2_logout_preserve")
+        let narrowingAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "narrowing")
+        let activeAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "active")
+        let narrowingProof1 = try XCTUnwrap(try proofStore.readProof(account: narrowingAccount))
+
+        // Keep u_log_1 narrowing command failing transiently while u_log_2 gets an active session.
+        let origPost = client.postIntegrationContextHandler
+        client.postIntegrationContextHandler = { userId, req, proof in
+            if req.commands.contains(where: { $0.operationId == "op_narrow_u1" }) {
+                throw AppActorError.networkError(URLError(.notConnectedToInternet))
+            }
+            if let origPost { return try await origPost(userId, req, proof) }
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: req.commands.map { cmd in
+                    IntegrationContextItemResultDTO(
+                        operationId: cmd.operationId, kind: "set_consent", scopeKind: "user", scopeId: userId,
+                        key: nil, purpose: "attribution", clientSeq: nil, version: 1,
+                        currentServerVersion: nil, currentConsentVersion: nil,
+                        status: "applied", reason: nil,
+                        currentConsent: IntegrationConsentSnapshotDTO(
+                            purpose: "attribution", decision: "granted", policyVersion: "id-p1", version: 1
+                        )
+                    )
+                }
+            )
+        }
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_log_2", isAnonymous: false, isCurrent: { true })
+        let meta2 = await manager.currentMetadataSnapshot()
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_log_2", installId: installId, sessionId: meta2.activeSession?.sessionId,
+            environment: .production, isNarrowing: false, purpose: "attribution",
+            command: .clearIdentifier(
+                operationId: "op_narrow_u2", scopeKind: "install", scopeId: installId,
+                key: "adjust_adid", clientSeq: 11, observedAt: "2026-12-23T00:00:01.000Z"
+            )
+        ))
+
+        // 1. Keychain write error on narrowing proof during logout preserves existing narrowing proof/session/commands AND active proof.
+        proofStore.failWrites = true
+        await manager.handleLogout(appUserId: "u_log_2")
+        proofStore.failWrites = false
+        let afterWriteFail = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterWriteFail.activeSession)
+        XCTAssertEqual(afterWriteFail.narrowingSession, narrowingMeta1)
+        XCTAssertEqual(try proofStore.readProof(account: narrowingAccount), narrowingProof1)
+        XCTAssertNotNil(try proofStore.readProof(account: activeAccount))
+        let queuedAfterWriteFail = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queuedAfterWriteFail.contains { $0.command.operationId == "op_narrow_u1" })
+
+        // 2. Queue decrypt failure (keyUnavailable) during logout preserves ciphertext, active proof, and narrowing state.
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_log_3", isAnonymous: false, isCurrent: { true })
+        let activeProof3 = try XCTUnwrap(try proofStore.readProof(account: activeAccount))
+        let ciphertextBefore = try XCTUnwrap(queueStore.read())
+        queueCrypto.simulateKeyUnavailable = true
+        await manager.handleLogout(appUserId: "u_log_3")
+        queueCrypto.simulateKeyUnavailable = false
+        let afterDecryptFail = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterDecryptFail.activeSession)
+        XCTAssertEqual(afterDecryptFail.narrowingSession, narrowingMeta1)
+        XCTAssertEqual(queueStore.read(), ciphertextBefore)
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), activeProof3)
+        XCTAssertEqual(try proofStore.readProof(account: narrowingAccount), narrowingProof1)
+    }
+
+    func testClearFreshlyMintedAnonymousDoesNotWaitOnInFlightIntegrationRequest() async throws {
+        let client = MockPaymentClient()
+        let requestEntered = AsyncSignal()
+        let releaseRequest = AsyncSignal()
+        let enteredOnce = OSAllocatedUnfairLock(initialState: false)
+        var sessionAttempts = 0
+
+        client.createIntegrationSessionHandler = { _, req in
+            sessionAttempts += 1
+            if sessionAttempts == 1 {
+                enteredOnce.withLock { $0 = true }
+                await requestEntered.signal()
+                await releaseRequest.wait()
+                throw AppActorError.serverError(
+                    httpStatus: 404, code: "NOT_FOUND", message: "Not found",
+                    details: nil, requestId: "r_block", isSignatureVerified: true
+                )
+            }
+            return IntegrationSessionResponseDTO(
+                sessionId: "sess_after", installId: req.installId, environment: req.environment,
+                status: "active", installProof: "proof_after_1234567890", createdAt: nil
+            )
+        }
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_w2_lock_free_clear",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            freshlyMintedAnonymousAppUserId: "appactor-anon-fresh-lockfree"
+        )
+
+        let inFlightTask = Task {
+            try await manager.setConsent(
+                purpose: .attribution, decision: .granted,
+                appUserId: "appactor-anon-fresh-lockfree", isAnonymous: true, isCurrent: { true }
+            )
+        }
+
+        await requestEntered.wait()
+        XCTAssertTrue(enteredOnce.withLock { $0 })
+
+        // Synchronous lock-free clear returns immediately while manager actor is blocked in HTTP call.
+        manager.clearFreshlyMintedAnonymousAppUserId(matching: "appactor-anon-fresh-lockfree")
+
+        await releaseRequest.signal()
+        do {
+            try await inFlightTask.value
+            XCTFail("Expected 404 without anonymous bootstrap because freshly minted ID was already cleared")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.httpStatus, 404)
+        }
+        XCTAssertEqual(client.getCustomerCalls.count, 0)
+    }
 }

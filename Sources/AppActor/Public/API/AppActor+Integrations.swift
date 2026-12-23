@@ -64,6 +64,10 @@ extension AppActor {
     /// Never prompts for ATT authorization. Reads `idfa` only when `advertising` consent
     /// is granted and ATT status is `.authorized`; reads `idfv` only when `attribution`
     /// consent is granted. No-op when neither identifier is eligible.
+    ///
+    /// Host apps calling this method with ATT authorized for ad-network tracking must declare
+    /// `NSPrivacyTracking`, the relevant tracking domains, and App Store privacy nutrition labels
+    /// in the host app's own privacy manifest.
     public func collectDeviceIdentifiers() async throws {
         let context = try captureIntegrationCallContext()
         try await context.manager.collectDeviceIdentifiers(

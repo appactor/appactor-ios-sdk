@@ -62,7 +62,7 @@ extension AppActor {
                 return accepted ? outcome.info : (customerInfo.appUserId == appUserId ? customerInfo : outcome.info)
             }
             if !outcome.fromOfflineCacheFallback, outcome.info.verification == .verified {
-                await integrationContextManager?.clearFreshlyMintedAnonymousAppUserId(for: appUserId)
+                integrationContextManager?.clearFreshlyMintedAnonymousAppUserId(matching: appUserId)
             }
             if paymentContext.customerMutationGeneration != startMutationGen &&
                 customerInfo.appUserId == appUserId {

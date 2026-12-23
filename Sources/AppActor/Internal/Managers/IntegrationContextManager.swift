@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private final class LockedInstallIdBox: Sendable {
+private final class LockedOptionalStringBox: Sendable {
     private let state = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     func get() -> String? {
@@ -10,6 +10,14 @@ private final class LockedInstallIdBox: Sendable {
 
     func set(_ value: String?) {
         state.withLock { $0 = value }
+    }
+
+    func clearIfMatching(_ value: String) {
+        state.withLock { current in
+            if current == value {
+                current = nil
+            }
+        }
     }
 }
 
@@ -46,9 +54,9 @@ actor AppActorIntegrationContextManager {
         let key: String
     }
 
-    private nonisolated let installIdBox = LockedInstallIdBox()
+    private nonisolated let installIdBox = LockedOptionalStringBox()
+    private nonisolated let freshlyMintedAnonymousBox = LockedOptionalStringBox()
     private var metadata: IntegrationContextMetadata
-    private var freshlyMintedAnonymousAppUserId: String?
     private var isOperationBusy = false
     private var operationWaiters: [CheckedContinuation<Void, Never>] = []
     private var isReset = false
@@ -86,7 +94,7 @@ actor AppActorIntegrationContextManager {
         self.silentSyncFetcher = silentSyncFetcher
         self.deviceIdentifierProvider = deviceIdentifierProvider
         self.receiptFileNameProvider = receiptFileNameProvider
-        self.freshlyMintedAnonymousAppUserId = freshlyMintedAnonymousAppUserId
+        self.freshlyMintedAnonymousBox.set(freshlyMintedAnonymousAppUserId)
         self.nowProvider = nowProvider
         self.sleepProvider = sleepProvider
         self.jitterProvider = jitterProvider
@@ -139,10 +147,10 @@ actor AppActorIntegrationContextManager {
             await self.alignStateToUser(appUserId)
 
             if decision == .denied {
-                // Local denial immediately blocks queued and future set_identifier writes for this purpose.
+                // Local denial immediately blocks queued and future set_identifier/set_consent(granted) writes for this purpose.
                 self.metadata.locallyDeniedPurposes.insert(purpose.rawValue)
                 self.persistMetadata()
-                self.removeQueuedSetIdentifiers(forUserId: appUserId, purposes: [purpose.rawValue])
+                self.removeSupersededCommandsForDenial(forUserId: appUserId, purpose: purpose.rawValue)
             }
 
             await self.flushNarrowingQueueIfNeeded(isCurrent: isCurrent)
@@ -151,6 +159,7 @@ actor AppActorIntegrationContextManager {
             let session = try await self.ensureActiveSessionAndSeeded(
                 appUserId: appUserId,
                 isAnonymous: isAnonymous,
+                preservingDeniedPurposes: decision == .denied ? [purpose.rawValue] : [],
                 isCurrent: isCurrent
             )
             try await self.ensureCurrent(isCurrent)
@@ -236,6 +245,14 @@ actor AppActorIntegrationContextManager {
         try await serialized {
             try await self.ensureCurrent(isCurrent)
             await self.alignStateToUser(appUserId)
+            if let existingInstallId = self.metadata.installId {
+                self.removeQueuedSetIdentifiers(
+                    forUserId: appUserId,
+                    installId: existingInstallId,
+                    scopeKind: spec.scopeKind.rawValue,
+                    key: spec.key
+                )
+            }
             await self.flushNarrowingQueueIfNeeded(isCurrent: isCurrent)
             try await self.ensureCurrent(isCurrent)
 
@@ -245,6 +262,12 @@ actor AppActorIntegrationContextManager {
                 isCurrent: isCurrent
             )
             try await self.ensureCurrent(isCurrent)
+            self.removeQueuedSetIdentifiers(
+                forUserId: appUserId,
+                installId: session.installId,
+                scopeKind: spec.scopeKind.rawValue,
+                key: spec.key
+            )
 
             do {
                 try await self.flushActiveQueueIfNeeded(
@@ -340,15 +363,14 @@ actor AppActorIntegrationContextManager {
     func setFreshlyMintedAnonymousAppUserId(_ appUserId: String?) async {
         await serializedNoThrow {
             guard !self.isReset else { return }
-            self.freshlyMintedAnonymousAppUserId = appUserId
+            self.freshlyMintedAnonymousBox.set(appUserId)
         }
     }
 
-    func clearFreshlyMintedAnonymousAppUserId(for appUserId: String) async {
-        await serializedNoThrow {
-            guard !self.isReset, self.freshlyMintedAnonymousAppUserId == appUserId else { return }
-            self.freshlyMintedAnonymousAppUserId = nil
-        }
+    /// Synchronous lock-only clear so `getCustomerInfo()` and purchase `.alreadyPosted`
+    /// never wait on an in-flight integration request.
+    nonisolated func clearFreshlyMintedAnonymousAppUserId(matching appUserId: String) {
+        freshlyMintedAnonymousBox.clearIfMatching(appUserId)
     }
 
     /// Invalidates the old user's session, proof, and pending non-narrowing queue on `logIn`.
@@ -356,7 +378,7 @@ actor AppActorIntegrationContextManager {
     func handleIdentityChanged(previousUserId: String, newUserId: String) async {
         await serializedNoThrow {
             guard !self.isReset else { return }
-            self.freshlyMintedAnonymousAppUserId = nil
+            self.freshlyMintedAnonymousBox.set(nil)
             self.proofStore.deleteProof(account: self.activeProofAccount)
             self.metadata.activeSession = nil
             self.metadata.stateUserId = newUserId
@@ -377,7 +399,7 @@ actor AppActorIntegrationContextManager {
     func handleLogout(appUserId: String) async {
         await serializedNoThrow {
             guard !self.isReset else { return }
-            self.freshlyMintedAnonymousAppUserId = nil
+            self.freshlyMintedAnonymousBox.set(nil)
             guard let active = self.metadata.activeSession,
                   active.userId == appUserId,
                   let installId = self.metadata.installId else {
@@ -426,9 +448,8 @@ actor AppActorIntegrationContextManager {
             do {
                 loadedQueue = try self.loadQueue()
             } catch {
-                // Transient Keychain/decrypt error: preserve encrypted queue blob and narrowing state untouched.
-                Log.identity.warn("Keychain unavailable loading queue during logout (preserving ciphertext and narrowing state): \(error.localizedDescription)")
-                self.proofStore.deleteProof(account: self.activeProofAccount)
+                // Transient Keychain/decrypt error: preserve encrypted queue blob, active proof, and narrowing state untouched.
+                Log.identity.warn("Keychain unavailable loading queue during logout (preserving ciphertext, active proof, and narrowing state): \(error.localizedDescription)")
                 self.metadata.activeSession = nil
                 self.metadata.consents = [:]
                 self.metadata.locallyDeniedPurposes = []
@@ -459,6 +480,7 @@ actor AppActorIntegrationContextManager {
                 }
             }
 
+            var shouldDeleteActiveProof = queueSaved
             if queueSaved {
                 if hasNarrowingForOutgoingUser, let activeProof {
                     do {
@@ -470,10 +492,8 @@ actor AppActorIntegrationContextManager {
                             environment: active.environment
                         )
                     } catch {
-                        self.proofStore.deleteProof(account: self.narrowingProofAccount)
-                        self.metadata.narrowingSession = nil
-                        self.removeNarrowingCommands()
-                        Log.identity.warn("Keychain unavailable for narrowing proof; dropping pending narrowing queue")
+                        shouldDeleteActiveProof = false
+                        Log.identity.warn("Keychain unavailable writing narrowing proof; preserving existing narrowing state and active proof")
                     }
                 } else if !coalescedQueue.contains(where: { $0.isNarrowing }) {
                     self.proofStore.deleteProof(account: self.narrowingProofAccount)
@@ -482,7 +502,9 @@ actor AppActorIntegrationContextManager {
                 }
             }
 
-            self.proofStore.deleteProof(account: self.activeProofAccount)
+            if shouldDeleteActiveProof {
+                self.proofStore.deleteProof(account: self.activeProofAccount)
+            }
             self.metadata.activeSession = nil
             self.metadata.consents = [:]
             self.metadata.locallyDeniedPurposes = []
@@ -505,7 +527,7 @@ actor AppActorIntegrationContextManager {
         storage.remove(forKey: AppActorPaymentStorageKey.integrationInstallId)
         storage.remove(forKey: AppActorPaymentStorageKey.integrationMetadata)
         metadata = IntegrationContextMetadata()
-        freshlyMintedAnonymousAppUserId = nil
+        freshlyMintedAnonymousBox.set(nil)
         installIdBox.set(nil)
     }
 
@@ -641,6 +663,7 @@ actor AppActorIntegrationContextManager {
     private func ensureActiveSessionAndSeeded(
         appUserId: String,
         isAnonymous: Bool,
+        preservingDeniedPurposes: Set<String> = [],
         isCurrent: () async -> Bool
     ) async throws -> ActiveSessionContext {
         try await ensureCurrent(isCurrent)
@@ -658,6 +681,7 @@ actor AppActorIntegrationContextManager {
                         appUserId: appUserId,
                         installId: installId,
                         installProof: storedProof,
+                        preservingDeniedPurposes: preservingDeniedPurposes,
                         isCurrent: isCurrent
                     )
                     currentActive.isContextSeeded = true
@@ -676,7 +700,7 @@ actor AppActorIntegrationContextManager {
         // Issue a fresh session.
         let hadSessionBefore = metadata.usersWithSessionHistory.contains(appUserId)
         let allowAnonymousBootstrap = isAnonymous
-            && freshlyMintedAnonymousAppUserId == appUserId
+            && freshlyMintedAnonymousBox.get() == appUserId
             && !hadSessionBefore
         let issued = try await createSessionWithRetries(
             appUserId: appUserId,
@@ -690,9 +714,7 @@ actor AppActorIntegrationContextManager {
         // Fail closed if Keychain cannot persist the proof.
         try proofStore.writeProof(issued.installProof, account: activeProofAccount)
 
-        if freshlyMintedAnonymousAppUserId == appUserId {
-            freshlyMintedAnonymousAppUserId = nil
-        }
+        freshlyMintedAnonymousBox.clearIfMatching(appUserId)
         let active = IntegrationActiveSessionMeta(
             userId: appUserId,
             sessionId: issued.sessionId,
@@ -708,6 +730,7 @@ actor AppActorIntegrationContextManager {
             appUserId: appUserId,
             installId: installId,
             installProof: issued.installProof,
+            preservingDeniedPurposes: preservingDeniedPurposes,
             isCurrent: isCurrent
         )
         try await ensureCurrent(isCurrent)
@@ -751,14 +774,14 @@ actor AppActorIntegrationContextManager {
                    error.code == "NOT_FOUND" || error.code == nil {
                     if allowAnonymousBootstrap,
                        !didAnonymousBootstrap,
-                       freshlyMintedAnonymousAppUserId == appUserId,
+                       freshlyMintedAnonymousBox.get() == appUserId,
                        !metadata.usersWithSessionHistory.contains(appUserId) {
                         didAnonymousBootstrap = true
                         try await ensureCurrent(isCurrent)
                         let customerResult = try await client.getCustomer(appUserId: appUserId, eTag: nil)
                         try await ensureCurrent(isCurrent)
                         if case .fresh(_, _, _, let verified) = customerResult, verified {
-                            freshlyMintedAnonymousAppUserId = nil
+                            freshlyMintedAnonymousBox.clearIfMatching(appUserId)
                         }
                         continue
                     }
@@ -799,6 +822,7 @@ actor AppActorIntegrationContextManager {
         appUserId: String,
         installId: String,
         installProof: String,
+        preservingDeniedPurposes: Set<String> = [],
         isCurrent: () async -> Bool
     ) async throws {
         var busyAttempt = 0
@@ -811,7 +835,11 @@ actor AppActorIntegrationContextManager {
                     installProof: installProof
                 )
                 try await ensureCurrent(isCurrent)
-                applySeededState(state, appUserId: appUserId)
+                applySeededState(
+                    state,
+                    appUserId: appUserId,
+                    preservingDeniedPurposes: preservingDeniedPurposes
+                )
                 return
             } catch let error as AppActorError {
                 try await ensureCurrent(isCurrent)
@@ -829,7 +857,11 @@ actor AppActorIntegrationContextManager {
         }
     }
 
-    private func applySeededState(_ state: IntegrationContextStateResponseDTO, appUserId: String) {
+    private func applySeededState(
+        _ state: IntegrationContextStateResponseDTO,
+        appUserId: String,
+        preservingDeniedPurposes: Set<String> = []
+    ) {
         metadata.stateUserId = appUserId
         let pendingDeniedPurposes: Set<String>?
         do {
@@ -858,7 +890,8 @@ actor AppActorIntegrationContextManager {
                 metadata.locallyDeniedPurposes.insert(purpose)
             } else if snapshot.decision == AppActorIntegrationConsentDecision.granted.rawValue,
                       let pendingDeniedPurposes,
-                      !pendingDeniedPurposes.contains(purpose) {
+                      !pendingDeniedPurposes.contains(purpose),
+                      !preservingDeniedPurposes.contains(purpose) {
                 metadata.locallyDeniedPurposes.remove(purpose)
             }
         }
@@ -941,7 +974,11 @@ actor AppActorIntegrationContextManager {
             ))
         }
 
-        try enqueueAndPersist(commands)
+        // Advertising device IDs (`idfa`) are live-send only and never persisted to disk.
+        let persistable = commands.filter { !Self.isLiveOnlyAdvertisingDeviceId($0.command) }
+        if !persistable.isEmpty {
+            try enqueueAndPersist(persistable)
+        }
 
         for chunk in Self.chunkCommandsRespectingUniqueKeys(commands) {
             try await sendCommandBatch(
@@ -1014,8 +1051,21 @@ actor AppActorIntegrationContextManager {
         while true {
             try await ensureCurrent(isCurrent)
             let loaded = try loadQueue()
-            let coalescedResult = Self.coalesceClearCommands(loaded)
-            if !coalescedResult.removedOperationIds.isEmpty {
+            var sanitized = loaded
+            let legacyIDFAEntries = loaded.filter { Self.isLiveOnlyAdvertisingDeviceId($0.command) }
+            if !legacyIDFAEntries.isEmpty {
+                let idfaEligible: Bool
+                if self.isConsentGrantedLocally(for: .advertising) {
+                    idfaEligible = (await self.deviceIdentifierProvider.trackingAuthorizedIDFA()) != nil
+                } else {
+                    idfaEligible = false
+                }
+                if !idfaEligible {
+                    sanitized.removeAll { Self.isLiveOnlyAdvertisingDeviceId($0.command) }
+                }
+            }
+            let coalescedResult = Self.coalesceClearCommands(sanitized)
+            if sanitized.count != loaded.count || !coalescedResult.removedOperationIds.isEmpty {
                 try saveQueue(coalescedResult.commands)
             }
             let matching = coalescedResult.commands.filter {
@@ -1134,6 +1184,7 @@ actor AppActorIntegrationContextManager {
             case "applied", "duplicate":
                 removeOpIds.insert(item.operationId)
                 if !isNarrowing {
+                    let batchEntry = batch.first { $0.command.operationId == item.operationId }
                     if item.kind == "set_consent", let purpose = item.purpose {
                         if let current = item.currentConsent {
                             metadata.consents[purpose] = IntegrationStoredConsent(
@@ -1141,7 +1192,8 @@ actor AppActorIntegrationContextManager {
                                 policyVersion: current.policyVersion,
                                 version: current.version
                             )
-                            if current.decision == AppActorIntegrationConsentDecision.granted.rawValue {
+                            if current.decision == AppActorIntegrationConsentDecision.granted.rawValue,
+                               batchEntry.map({ Self.isSetConsentGranted($0.command) }) == true {
                                 metadata.locallyDeniedPurposes.remove(purpose)
                             } else if current.decision == AppActorIntegrationConsentDecision.denied.rawValue {
                                 metadata.locallyDeniedPurposes.insert(purpose)
@@ -1172,11 +1224,12 @@ actor AppActorIntegrationContextManager {
                                 policyVersion: current.policyVersion,
                                 version: current.version
                             )
-                            if current.decision == AppActorIntegrationConsentDecision.granted.rawValue {
-                                metadata.locallyDeniedPurposes.remove(purpose)
-                            } else if current.decision == AppActorIntegrationConsentDecision.denied.rawValue {
+                            if current.decision == AppActorIntegrationConsentDecision.denied.rawValue {
                                 metadata.locallyDeniedPurposes.insert(purpose)
                             }
+                            // Never clear locallyDeniedPurposes on consent_version_conflict:
+                            // a denied write conflicting with "granted" keeps local denial enforced
+                            // until an explicit setConsent(.granted) is confirmed by the server.
                         }
                         if firstError == nil {
                             firstError = AppActorError.serverError(
@@ -1480,6 +1533,30 @@ actor AppActorIntegrationContextManager {
         return false
     }
 
+    private static func isSetConsentGranted(_ command: IntegrationContextCommandDTO) -> Bool {
+        if case let .setConsent(_, _, decision, _, _) = command {
+            return decision == AppActorIntegrationConsentDecision.granted.rawValue
+        }
+        return false
+    }
+
+    private static func isLiveOnlyAdvertisingDeviceId(_ command: IntegrationContextCommandDTO) -> Bool {
+        guard case let .setIdentifier(_, _, _, key, _, _, _, _, _) = command else {
+            return false
+        }
+        return key == AppActorIntegrationValidation.idfaSpec.key
+    }
+
+    private static func commandPurpose(_ command: IntegrationContextCommandDTO) -> String? {
+        switch command {
+        case let .setConsent(_, purpose, _, _, _):
+            return purpose
+        case let .setIdentifier(_, _, _, key, _, _, _, _, _),
+             let .clearIdentifier(_, _, _, key, _, _):
+            return purpose(forKey: key)
+        }
+    }
+
     private static func coalesceClearCommands(
         _ queue: [PendingIntegrationCommand]
     ) -> (commands: [PendingIntegrationCommand], removedOperationIds: Set<String>) {
@@ -1601,11 +1678,13 @@ actor AppActorIntegrationContextManager {
     }
 
     private func saveQueue(_ commands: [PendingIntegrationCommand]) throws {
-        if commands.isEmpty {
+        // Defense in depth: advertising device IDs (`idfa`) are never persisted to disk.
+        let persistable = commands.filter { !Self.isLiveOnlyAdvertisingDeviceId($0.command) }
+        if persistable.isEmpty {
             queueBlobStore.delete()
             return
         }
-        let plaintext = try JSONEncoder().encode(commands)
+        let plaintext = try JSONEncoder().encode(persistable)
         guard let sealed = queueCrypto.seal(plaintext, cacheKey: queueCacheKey) else {
             throw AppActorError.clientError(
                 kind: .notAvailable,
@@ -1630,7 +1709,8 @@ actor AppActorIntegrationContextManager {
     private func removeCommandsAndInvalidatedWrites(
         operationIds: Set<String>,
         userId: String?,
-        invalidatedPurposes: Set<String>
+        invalidatedPurposes: Set<String>,
+        alsoDropQueuedGrants: Bool = false
     ) {
         do {
             var queue = try loadQueue()
@@ -1643,10 +1723,14 @@ actor AppActorIntegrationContextManager {
                    !invalidatedPurposes.isEmpty,
                    entry.userId == userId,
                    !entry.isNarrowing,
-                   let purpose = entry.purpose,
-                   invalidatedPurposes.contains(purpose),
-                   Self.isSetIdentifier(entry.command) {
-                    return true
+                   let purpose = entry.purpose ?? Self.commandPurpose(entry.command),
+                   invalidatedPurposes.contains(purpose) {
+                    if Self.isSetIdentifier(entry.command) {
+                        return true
+                    }
+                    if alsoDropQueuedGrants, Self.isSetConsentGranted(entry.command) {
+                        return true
+                    }
                 }
                 return false
             }
@@ -1658,8 +1742,39 @@ actor AppActorIntegrationContextManager {
         }
     }
 
-    private func removeQueuedSetIdentifiers(forUserId userId: String, purposes: Set<String>) {
-        removeCommandsAndInvalidatedWrites(operationIds: [], userId: userId, invalidatedPurposes: purposes)
+    private func removeSupersededCommandsForDenial(forUserId userId: String, purpose: String) {
+        removeCommandsAndInvalidatedWrites(
+            operationIds: [],
+            userId: userId,
+            invalidatedPurposes: [purpose],
+            alsoDropQueuedGrants: true
+        )
+    }
+
+    private func removeQueuedSetIdentifiers(
+        forUserId userId: String,
+        installId: String,
+        scopeKind: String,
+        key: String
+    ) {
+        do {
+            var queue = try loadQueue()
+            let before = queue.count
+            queue.removeAll { entry in
+                guard !entry.isNarrowing,
+                      entry.userId == userId,
+                      entry.installId == installId,
+                      case let .setIdentifier(_, entryScopeKind, _, entryKey, _, _, _, _, _) = entry.command else {
+                    return false
+                }
+                return entryScopeKind == scopeKind && entryKey == key
+            }
+            if queue.count != before {
+                try saveQueue(queue)
+            }
+        } catch {
+            Log.sdk.warn("Could not prune superseded set_identifier commands (preserving ciphertext): \(error.localizedDescription)")
+        }
     }
 
     private func dropNonNarrowingCommands(forUserId userId: String) {
