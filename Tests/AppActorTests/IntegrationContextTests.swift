@@ -2189,4 +2189,124 @@ final class IntegrationContextTests: XCTestCase {
         let remainingQueue = try await manager.pendingQueueSnapshot()
         XCTAssertTrue(remainingQueue.isEmpty)
     }
+
+    func testMigratedNarrowingProofPreservedAcrossSubsequentUserLogoutWithoutNewNarrowing() async throws {
+        let client = MockPaymentClient()
+        let proofStore = InMemoryProofStore()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let projectScope = AppActorCacheResource.apiKeyHash("pk_test_migrated_logout")
+        let activeAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "active")
+        let narrowingAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "narrowing")
+
+        client.createIntegrationSessionHandler = { userId, req in
+            IntegrationSessionResponseDTO(
+                sessionId: "sess_\(userId)", installId: req.installId, environment: req.environment,
+                status: "active", installProof: "proof_\(userId)_1234567890", createdAt: nil
+            )
+        }
+        let makeAppliedHandler: @Sendable (String, IntegrationContextWriteRequest, String) async throws -> IntegrationContextWriteResponseDTO = { userId, req, _ in
+            IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: req.commands.map { cmd in
+                    let isConsent: Bool
+                    if case .setConsent = cmd { isConsent = true } else { isConsent = false }
+                    return IntegrationContextItemResultDTO(
+                        operationId: cmd.operationId, kind: isConsent ? "set_consent" : "clear_identifier",
+                        scopeKind: isConsent ? "user" : "install", scopeId: isConsent ? userId : req.installId,
+                        key: isConsent ? nil : "appsflyer_id", purpose: isConsent ? "attribution" : nil,
+                        clientSeq: isConsent ? nil : 10, version: 1,
+                        currentServerVersion: nil, currentConsentVersion: nil,
+                        status: "applied", reason: nil,
+                        currentConsent: isConsent
+                            ? IntegrationConsentSnapshotDTO(purpose: "attribution", decision: "granted", policyVersion: "id-p1", version: 1)
+                            : nil
+                    )
+                }
+            )
+        }
+        client.postIntegrationContextHandler = makeAppliedHandler
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_migrated_logout",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: proofStore,
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: queueStore
+        )
+
+        // User A creates a session and queues a narrowing-eligible command.
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_mig_a", isAnonymous: false, isCurrent: { true })
+        let metaA = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(metaA.installId)
+        let sessionIdA = try XCTUnwrap(metaA.activeSession?.sessionId)
+
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_mig_a", installId: installId, sessionId: sessionIdA,
+            environment: .production, isNarrowing: false, purpose: "attribution",
+            command: .clearIdentifier(
+                operationId: "op_mig_a_narrow", scopeKind: "install", scopeId: installId,
+                key: "appsflyer_id", clientSeq: 10, observedAt: "2026-12-23T00:00:01.000Z"
+            )
+        ))
+
+        // User A logs out with Keychain write failure on narrowingProofAccount.
+        proofStore.failWriteAccounts = [narrowingAccount]
+        await manager.handleLogout(appUserId: "u_mig_a")
+        proofStore.failWriteAccounts = []
+
+        let afterLogoutA = await manager.currentMetadataSnapshot()
+        XCTAssertEqual(afterLogoutA.narrowingSession?.usesActiveProofSlot, true)
+        XCTAssertNil(try proofStore.readProof(account: narrowingAccount))
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_mig_a_1234567890")
+        let queueAfterLogoutA = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queueAfterLogoutA.contains { $0.command.operationId == "op_mig_a_narrow" && !$0.isNarrowing })
+
+        // Narrowing flush hits transient network error for User A while narrowingProofAccount succeeds on migration;
+        // User B creates and seeds its session cleanly.
+        client.postIntegrationContextHandler = { userId, req, proof in
+            if userId == "u_mig_a" {
+                throw AppActorError.networkError(URLError(.notConnectedToInternet))
+            }
+            return try await makeAppliedHandler(userId, req, proof)
+        }
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_mig_b", isAnonymous: false, isCurrent: { true })
+
+        let afterSessionB = await manager.currentMetadataSnapshot()
+        XCTAssertEqual(afterSessionB.activeSession?.userId, "u_mig_b")
+        XCTAssertEqual(afterSessionB.narrowingSession?.userId, "u_mig_a")
+        XCTAssertEqual(afterSessionB.narrowingSession?.usesActiveProofSlot, false)
+        XCTAssertEqual(try proofStore.readProof(account: narrowingAccount), "proof_u_mig_a_1234567890")
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_mig_b_1234567890")
+        let queueAfterSessionB = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queueAfterSessionB.contains { $0.command.operationId == "op_mig_a_narrow" && !$0.isNarrowing })
+
+        // User B logs out with no new narrowing commands; User A's migrated narrowing state must survive.
+        await manager.handleLogout(appUserId: "u_mig_b")
+
+        let afterLogoutB = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterLogoutB.activeSession)
+        XCTAssertEqual(afterLogoutB.narrowingSession?.userId, "u_mig_a")
+        XCTAssertEqual(afterLogoutB.narrowingSession?.usesActiveProofSlot, false)
+        XCTAssertEqual(try proofStore.readProof(account: narrowingAccount), "proof_u_mig_a_1234567890")
+        XCTAssertNil(try proofStore.readProof(account: activeAccount))
+        let queueAfterLogoutB = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queueAfterLogoutB.contains { $0.command.operationId == "op_mig_a_narrow" && !$0.isNarrowing })
+
+        // Once network recovers, User A's preserved command flushes cleanly with User A's proof.
+        client.postIntegrationContextHandler = makeAppliedHandler
+        await manager.flushNarrowingQueue()
+
+        let flushed = try XCTUnwrap(client.postIntegrationContextCalls.last)
+        XCTAssertEqual(flushed.appUserId, "u_mig_a")
+        XCTAssertEqual(flushed.installProof, "proof_u_mig_a_1234567890")
+        XCTAssertEqual(flushed.request.commands.map(\.operationId), ["op_mig_a_narrow"])
+        let afterFlush = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterFlush.narrowingSession)
+        XCTAssertNil(try proofStore.readProof(account: narrowingAccount))
+        XCTAssertNil(try proofStore.readProof(account: activeAccount))
+        let finalQueue = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(finalQueue.isEmpty)
+    }
 }

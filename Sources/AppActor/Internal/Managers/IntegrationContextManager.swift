@@ -523,7 +523,10 @@ actor AppActorIntegrationContextManager {
                     }
                 }
                 shouldDeleteActiveProof = queueSaved
-                if queueSaved, !coalescedQueue.contains(where: { $0.isNarrowing }) {
+                let hasExistingNarrowingCommands = self.metadata.narrowingSession.map { existing in
+                    coalescedQueue.contains(where: { Self.isNarrowingCandidate($0, for: existing) })
+                } ?? coalescedQueue.contains(where: { $0.isNarrowing })
+                if queueSaved, !hasExistingNarrowingCommands {
                     self.proofStore.deleteProof(account: self.narrowingProofAccount)
                     self.metadata.narrowingSession = nil
                     self.removeNarrowingCommands()
