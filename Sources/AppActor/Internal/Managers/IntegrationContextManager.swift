@@ -725,6 +725,24 @@ actor AppActorIntegrationContextManager {
             }
         }
 
+        // Never overwrite a still-live narrowing fallback proof in activeProofAccount.
+        if let narrowing = metadata.narrowingSession, narrowing.usesActiveProofSlot == true {
+            if let fallbackProof = try proofStore.readProof(account: activeProofAccount) {
+                try proofStore.writeProof(fallbackProof, account: narrowingProofAccount)
+                metadata.narrowingSession = IntegrationNarrowingSessionMeta(
+                    userId: narrowing.userId,
+                    installId: narrowing.installId,
+                    sessionId: narrowing.sessionId,
+                    environment: narrowing.environment,
+                    usesActiveProofSlot: false
+                )
+                persistMetadata()
+                proofStore.deleteProof(account: activeProofAccount)
+            } else {
+                clearNarrowingState()
+            }
+        }
+
         // Issue a fresh session.
         let hadSessionBefore = metadata.usersWithSessionHistory.contains(appUserId)
         let allowAnonymousBootstrap = isAnonymous

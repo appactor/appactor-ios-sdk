@@ -10,6 +10,7 @@ private final class InMemoryProofStore: AppActorIntegrationProofStore, @unchecke
     private let lock = NSLock()
     private var entries: [String: String] = [:]
     var failWrites = false
+    var failWriteAccounts: Set<String> = []
     var failReads = false
 
     func readProof(account: String) throws -> String? {
@@ -23,7 +24,7 @@ private final class InMemoryProofStore: AppActorIntegrationProofStore, @unchecke
 
     func writeProof(_ proof: String, account: String) throws {
         try lock.withLock {
-            if failWrites {
+            if failWrites || failWriteAccounts.contains(account) {
                 throw AppActorError.clientError(kind: .notAvailable, code: "KEYCHAIN_UNAVAILABLE", message: "Keychain locked")
             }
             entries[account] = proof
@@ -2082,6 +2083,109 @@ final class IntegrationContextTests: XCTestCase {
 
         let sentCommands = client.postIntegrationContextCalls.dropFirst(callsBeforeFlush).flatMap(\.request.commands)
         XCTAssertFalse(sentCommands.contains { $0.operationId == "op_denied_set_id" })
+        let remainingQueue = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(remainingQueue.isEmpty)
+    }
+
+    func testNarrowingFallbackProofNotOverwrittenWhenFlushFailsAndNarrowingSlotUnwritable() async throws {
+        let client = MockPaymentClient()
+        let proofStore = InMemoryProofStore()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let projectScope = AppActorCacheResource.apiKeyHash("pk_test_guard_fallback")
+        let activeAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "active")
+        let narrowingAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "narrowing")
+
+        client.createIntegrationSessionHandler = { userId, req in
+            IntegrationSessionResponseDTO(
+                sessionId: "sess_\(userId)", installId: req.installId, environment: req.environment,
+                status: "active", installProof: "proof_\(userId)_1234567890", createdAt: nil
+            )
+        }
+        client.postIntegrationContextHandler = { userId, req, _ in
+            IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: req.commands.map { cmd in
+                    let isConsent: Bool
+                    if case .setConsent = cmd { isConsent = true } else { isConsent = false }
+                    return IntegrationContextItemResultDTO(
+                        operationId: cmd.operationId, kind: isConsent ? "set_consent" : "clear_identifier",
+                        scopeKind: isConsent ? "user" : "install", scopeId: isConsent ? userId : req.installId,
+                        key: isConsent ? nil : "appsflyer_id", purpose: isConsent ? "attribution" : nil,
+                        clientSeq: isConsent ? nil : 10, version: 1,
+                        currentServerVersion: nil, currentConsentVersion: nil,
+                        status: "applied", reason: nil,
+                        currentConsent: isConsent
+                            ? IntegrationConsentSnapshotDTO(purpose: "attribution", decision: "granted", policyVersion: "id-p1", version: 1)
+                            : nil
+                    )
+                }
+            )
+        }
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_guard_fallback",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: proofStore,
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: queueStore
+        )
+
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_guard_out", isAnonymous: false, isCurrent: { true })
+        let outMeta = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(outMeta.installId)
+        let outSessionId = try XCTUnwrap(outMeta.activeSession?.sessionId)
+
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_guard_out", installId: installId, sessionId: outSessionId,
+            environment: .production, isNarrowing: false, purpose: "attribution",
+            command: .clearIdentifier(
+                operationId: "op_guard_narrow", scopeKind: "install", scopeId: installId,
+                key: "appsflyer_id", clientSeq: 10, observedAt: "2026-12-23T00:00:01.000Z"
+            )
+        ))
+
+        // Fail writes only on narrowingProofAccount so activeProofAccount would be overwritten if unguarded.
+        proofStore.failWriteAccounts = [narrowingAccount]
+        await manager.handleLogout(appUserId: "u_guard_out")
+
+        let afterLogout = await manager.currentMetadataSnapshot()
+        XCTAssertEqual(afterLogout.narrowingSession?.usesActiveProofSlot, true)
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_guard_out_1234567890")
+        XCTAssertNil(try proofStore.readProof(account: narrowingAccount))
+
+        // Narrowing flush hits transient network error while narrowingProofAccount is still unwritable.
+        let savedHandler = client.postIntegrationContextHandler
+        client.postIntegrationContextHandler = { _, _, _ in
+            throw AppActorError.networkError(URLError(.notConnectedToInternet))
+        }
+        do {
+            try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_guard_next", isAnonymous: false, isCurrent: { true })
+            XCTFail("Expected KEYCHAIN_UNAVAILABLE when narrowing fallback proof cannot be migrated")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "KEYCHAIN_UNAVAILABLE")
+        }
+
+        // Original proof in activeProofAccount is untouched and no new session was issued.
+        XCTAssertFalse(client.createIntegrationSessionCalls.contains { $0.appUserId == "u_guard_next" })
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_guard_out_1234567890")
+        let afterFailedNext = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterFailedNext.activeSession)
+        XCTAssertEqual(afterFailedNext.narrowingSession?.usesActiveProofSlot, true)
+
+        // Once connectivity recovers, narrowing queue still flushes with outgoing user's original proof and clears cleanly.
+        client.postIntegrationContextHandler = savedHandler
+        await manager.flushNarrowingQueue()
+
+        let flushed = try XCTUnwrap(client.postIntegrationContextCalls.last)
+        XCTAssertEqual(flushed.appUserId, "u_guard_out")
+        XCTAssertEqual(flushed.installProof, "proof_u_guard_out_1234567890")
+        XCTAssertEqual(flushed.request.commands.map(\.operationId), ["op_guard_narrow"])
+        let afterFlush = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterFlush.narrowingSession)
+        XCTAssertNil(try proofStore.readProof(account: activeAccount))
+        XCTAssertNil(try proofStore.readProof(account: narrowingAccount))
         let remainingQueue = try await manager.pendingQueueSnapshot()
         XCTAssertTrue(remainingQueue.isEmpty)
     }
