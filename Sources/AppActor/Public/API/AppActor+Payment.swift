@@ -227,6 +227,13 @@ extension AppActor {
         let queueStore = AppActorAtomicJSONQueueStore(directory: directory)
         let processor = makePaymentProcessor(store: queueStore, client: client)
         let silentSyncFetcher = AppActorStoreKitSilentSyncFetcher()
+        // Establish the canonical local identity synchronously so configure()
+        // returns with appUserId/isAnonymous immediately usable.
+        let previousAppUserId = storage.currentAppUserId
+        let resolvedAppUserId = storage.resolveAppUserId(explicit: config.appUserId)
+        let freshlyMintedAnonymousId: String? = (resolvedAppUserId != previousAppUserId && storage.isCurrentAppUserIdAnonymous)
+            ? resolvedAppUserId
+            : nil
         let integrationQueueDir = directory ?? AppActorAtomicJSONQueueStore.defaultDirectory
         let seededInstallId = AppActorIntegrationContextManager.seedCachedInstallId(in: storage)
         AppActorPaymentContext._integrationInstallId = seededInstallId
@@ -236,7 +243,8 @@ extension AppActor {
             storage: storage,
             client: client,
             queueBlobStore: FileIntegrationQueueBlobStore(directory: integrationQueueDir),
-            silentSyncFetcher: silentSyncFetcher
+            silentSyncFetcher: silentSyncFetcher,
+            freshlyMintedAnonymousAppUserId: freshlyMintedAnonymousId
         )
         self.integrationContextManager = integrationManager
         self.paymentQueueStore = queueStore
@@ -251,10 +259,6 @@ extension AppActor {
         self.storeKitSilentSyncFetcher = silentSyncFetcher
         self.subscriptionStatusSyncCoordinator = AppActorSubscriptionStatusSyncCoordinator(storage: storage)
 
-        // Establish the canonical local identity synchronously so configure()
-        // returns with appUserId/isAnonymous immediately usable.
-        let previousAppUserId = storage.currentAppUserId
-        storage.resolveAppUserId(explicit: config.appUserId)
         self.customerAttributesManager.updateDependencies(
             storage: storage, client: client, previousAppUserId: previousAppUserId
         )
@@ -857,7 +861,9 @@ extension AppActor {
         storage.clearAppAccountToken()
 
         transition.advance()
-        storage.generateAnonymousAppUserId()
+        let newAnonymousAppUserId = storage.generateAnonymousAppUserId()
+        await integrationContextManager?.setFreshlyMintedAnonymousAppUserId(newAnonymousAppUserId)
+        try transition.check()
 
         storage.ensureAppAccountToken()
         storage.clearLegacyIdentityState()

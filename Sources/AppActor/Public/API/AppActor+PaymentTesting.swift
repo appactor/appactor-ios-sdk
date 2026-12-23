@@ -51,6 +51,12 @@ extension AppActor {
         let queueStore = paymentQueueStore ?? AppActorAtomicJSONQueueStore()
         let processor = makePaymentProcessor(store: queueStore, client: client)
         let storeKitFetcher = silentSyncFetcher ?? AppActorStoreKitSilentSyncFetcher()
+        // Tests skip bootstrap, so eagerly establish the local identity now.
+        let previousAppUserId = storage.currentAppUserId
+        let resolvedAppUserId = storage.resolveAppUserId(explicit: config.appUserId)
+        let freshlyMintedAnonymousId: String? = (resolvedAppUserId != previousAppUserId && storage.isCurrentAppUserIdAnonymous)
+            ? resolvedAppUserId
+            : nil
         let seededInstallId = AppActorIntegrationContextManager.seedCachedInstallId(in: storage)
         AppActorPaymentContext._integrationInstallId = seededInstallId
         self.integrationContextManager = AppActorIntegrationContextManager(
@@ -61,7 +67,8 @@ extension AppActor {
             proofStore: integrationProofStore,
             queueBlobStore: integrationQueueStore ?? InMemoryIntegrationQueueBlobStore(),
             silentSyncFetcher: storeKitFetcher,
-            deviceIdentifierProvider: deviceIdentifierProvider ?? SystemDeviceIdentifierProvider()
+            deviceIdentifierProvider: deviceIdentifierProvider ?? SystemDeviceIdentifierProvider(),
+            freshlyMintedAnonymousAppUserId: freshlyMintedAnonymousId
         )
         self.paymentQueueStore = queueStore
         self.paymentProcessor = processor
@@ -76,9 +83,6 @@ extension AppActor {
 
         self.asaManager = nil
 
-        // Tests skip bootstrap, so eagerly establish the local identity now.
-        let previousAppUserId = storage.currentAppUserId
-        storage.resolveAppUserId(explicit: config.appUserId)
         self.customerAttributesManager.updateDependencies(
             storage: storage, client: client, previousAppUserId: previousAppUserId
         )

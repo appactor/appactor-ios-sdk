@@ -39,9 +39,29 @@ struct IntegrationContextMetadata: Codable, Sendable, Equatable {
 struct PendingIntegrationCommand: Codable, Sendable, Equatable {
     let userId: String
     let installId: String
+    let sessionId: String?
+    let environment: AppActorIntegrationEnvironment?
     var isNarrowing: Bool
     let purpose: String?
     let command: IntegrationContextCommandDTO
+
+    init(
+        userId: String,
+        installId: String,
+        sessionId: String? = nil,
+        environment: AppActorIntegrationEnvironment? = nil,
+        isNarrowing: Bool,
+        purpose: String? = nil,
+        command: IntegrationContextCommandDTO
+    ) {
+        self.userId = userId
+        self.installId = installId
+        self.sessionId = sessionId
+        self.environment = environment
+        self.isNarrowing = isNarrowing
+        self.purpose = purpose
+        self.command = command
+    }
 }
 
 // MARK: - Proof Keychain Store
