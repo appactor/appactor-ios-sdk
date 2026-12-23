@@ -303,8 +303,23 @@ actor AppActorIntegrationContextManager {
     func collectDeviceIdentifiers(
         appUserId: String,
         isAnonymous: Bool,
+        idfa: String? = nil,
         isCurrent: @escaping @Sendable () async -> Bool
     ) async throws {
+        let normalizedIDFA: String?
+        if let rawIDFA = idfa {
+            let trimmed = rawIDFA.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased() == AppActorIntegrationValidation.zeroUUID {
+                normalizedIDFA = nil
+            } else if let validIDFA = AppActorIntegrationValidation.validatedDeviceUUID(trimmed) {
+                normalizedIDFA = validIDFA
+            } else {
+                throw AppActorError.validationError("Invalid idfa format; expected a valid UUID string.")
+            }
+        } else {
+            normalizedIDFA = nil
+        }
+
         try await serialized {
             try await self.ensureCurrent(isCurrent)
             await self.alignStateToUser(appUserId)
@@ -334,11 +349,8 @@ actor AppActorIntegrationContextManager {
             try await self.ensureCurrent(isCurrent)
 
             var entries: [(spec: AppActorIntegrationIdentifierSpec, value: String)] = []
-            if self.isConsentGrantedLocally(for: .advertising) {
-                let rawIDFA = await self.deviceIdentifierProvider.trackingAuthorizedIDFA()
-                if let validIDFA = AppActorIntegrationValidation.validatedDeviceUUID(rawIDFA) {
-                    entries.append((spec: AppActorIntegrationValidation.idfaSpec, value: validIDFA))
-                }
+            if self.isConsentGrantedLocally(for: .advertising), let validIDFA = normalizedIDFA {
+                entries.append((spec: AppActorIntegrationValidation.idfaSpec, value: validIDFA))
             }
             if self.isConsentGrantedLocally(for: .attribution) {
                 let rawIDFV = await self.deviceIdentifierProvider.vendorIDFV()

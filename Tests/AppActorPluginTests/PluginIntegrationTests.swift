@@ -171,6 +171,42 @@ final class PluginIntegrationTests: XCTestCase {
         XCTAssertEqual(cleared["success"] as? Bool, true)
     }
 
+    func testCollectDeviceIdentifiersPluginAcceptsEmptyAndOptionalStringIDFA() async throws {
+        let empty = try parseEnvelope(await AppActorPlugin.shared.execute(
+            method: "collect_device_identifiers",
+            withJson: "{}"
+        ))
+        XCTAssertEqual(empty["success"] as? Bool, true)
+
+        let valid = try parseEnvelope(await AppActorPlugin.shared.execute(
+            method: "collect_device_identifiers",
+            withJson: #"{"idfa":"11111111-2222-4333-8444-555555555555"}"#
+        ))
+        XCTAssertEqual(valid["success"] as? Bool, true)
+
+        let zero = try parseEnvelope(await AppActorPlugin.shared.execute(
+            method: "collect_device_identifiers",
+            withJson: #"{"idfa":"00000000-0000-0000-0000-000000000000"}"#
+        ))
+        XCTAssertEqual(zero["success"] as? Bool, true)
+
+        let malformed = try parseEnvelope(await AppActorPlugin.shared.execute(
+            method: "collect_device_identifiers",
+            withJson: #"{"idfa":"not-a-uuid"}"#
+        ))
+        let malformedError = try XCTUnwrap(malformed["error"] as? [String: Any])
+        XCTAssertEqual(malformedError["code"] as? Int, AppActorPluginError.sdkValidation)
+
+        for invalidPayload in [#"{"idfa":123}"#, #"{"idfa":true}"#, #"{"idfa":[]}"#, #"{"idfa":{}}"#] {
+            let envelope = try parseEnvelope(await AppActorPlugin.shared.execute(
+                method: "collect_device_identifiers",
+                withJson: invalidPayload
+            ))
+            let error = try XCTUnwrap(envelope["error"] as? [String: Any], "should reject \(invalidPayload)")
+            XCTAssertEqual(error["code"] as? Int, AppActorPluginError.decodingFailed)
+        }
+    }
+
     private func parseEnvelope(_ json: String) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
     }

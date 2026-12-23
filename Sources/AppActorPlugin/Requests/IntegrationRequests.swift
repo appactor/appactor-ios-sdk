@@ -76,9 +76,11 @@ struct ClearIntegrationIdentifierRequest: AppActorPluginRequest {
 struct CollectDeviceIdentifiersRequest: AppActorPluginRequest {
     static let method = "collect_device_identifiers"
 
+    let idfa: String?
+
     @MainActor
     func execute() async throws -> AppActorPluginResult {
-        try await AppActor.shared.collectDeviceIdentifiers()
+        try await AppActor.shared.collectDeviceIdentifiers(idfa: idfa)
         return .successVoid
     }
 }

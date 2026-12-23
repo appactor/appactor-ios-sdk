@@ -70,10 +70,8 @@ private final class TestQueueCrypto: AppActorIntegrationQueueCrypto, @unchecked 
 }
 
 private struct MockDeviceIdentifierProvider: AppActorDeviceIdentifierProvider {
-    let idfa: String?
     let idfv: String?
 
-    func trackingAuthorizedIDFA() async -> String? { idfa }
     func vendorIDFV() async -> String? { idfv }
 }
 
@@ -667,31 +665,58 @@ final class IntegrationContextTests: XCTestCase {
 
     // MARK: 8. Device Identifier Collector Gating
 
-    func testCollectDeviceIdentifiersRespectsConsentAndATTAuthorization() async throws {
+    func testCollectDeviceIdentifiersRespectsConsentAndExplicitIDFA() async throws {
         let client = MockPaymentClient()
         let validIDFA = "11111111-2222-4333-8444-555555555555"
         let validIDFV = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
 
-        // Case 1: unconsented -> no-op
+        // Case 1: unconsented -> no-op even when valid idfa is provided
         let unconsented = AppActorIntegrationContextManager(
             apiKey: "pk_test_dev_1", environmentOverride: .production,
             storage: InMemoryPaymentStorage(), client: client,
             proofStore: InMemoryProofStore(), queueCrypto: TestQueueCrypto(),
             queueBlobStore: InMemoryIntegrationQueueBlobStore(),
-            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfa: validIDFA, idfv: validIDFV)
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfv: validIDFV)
         )
-        try await unconsented.collectDeviceIdentifiers(appUserId: "u1", isAnonymous: false, isCurrent: { true })
+        try await unconsented.collectDeviceIdentifiers(
+            appUserId: "u1", isAnonymous: false, idfa: validIDFA, isCurrent: { true }
+        )
         XCTAssertEqual(client.postIntegrationContextCalls.count, 0)
 
-        // Case 2: advertising granted but ATT unauthorized (nil idfa) + attribution granted -> idfv only
-        try await unconsented.setConsent(purpose: .advertising, decision: .granted, appUserId: "u1", isAnonymous: false, isCurrent: { true })
-        try await unconsented.setConsent(purpose: .attribution, decision: .granted, appUserId: "u1", isAnonymous: false, isCurrent: { true })
+        // Malformed or blank non-nil idfa throws validation error (2003 in plugin bridge)
+        for badIDFA in ["not-a-uuid", "", "   "] {
+            do {
+                try await unconsented.collectDeviceIdentifiers(
+                    appUserId: "u1", isAnonymous: false, idfa: badIDFA, isCurrent: { true }
+                )
+                XCTFail("Expected validation error for idfa='\(badIDFA)'")
+            } catch let error as AppActorError {
+                XCTAssertEqual(error.kind, .validation)
+            }
+        }
+
+        // Case 2: advertising granted with all-zero idfa -> ineligible no-op (does not throw or send)
+        let zeroOnlyManager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_dev_zero", environmentOverride: .production,
+            storage: InMemoryPaymentStorage(), client: client,
+            proofStore: InMemoryProofStore(), queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfv: validIDFV)
+        )
+        try await zeroOnlyManager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u_zero", isAnonymous: false, isCurrent: { true })
+        let callsBeforeZero = client.postIntegrationContextCalls.count
+        try await zeroOnlyManager.collectDeviceIdentifiers(
+            appUserId: "u_zero", isAnonymous: false, idfa: "  00000000-0000-0000-0000-000000000000  ", isCurrent: { true }
+        )
+        XCTAssertEqual(client.postIntegrationContextCalls.count, callsBeforeZero)
+
+        // Case 3: advertising + attribution granted, idfa: nil -> idfv only
         let idfvOnlyManager = AppActorIntegrationContextManager(
             apiKey: "pk_test_dev_2", environmentOverride: .production,
             storage: InMemoryPaymentStorage(), client: client,
             proofStore: InMemoryProofStore(), queueCrypto: TestQueueCrypto(),
             queueBlobStore: InMemoryIntegrationQueueBlobStore(),
-            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfa: nil, idfv: validIDFV)
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfv: validIDFV)
         )
         try await idfvOnlyManager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u2", isAnonymous: false, isCurrent: { true })
         try await idfvOnlyManager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u2", isAnonymous: false, isCurrent: { true })
@@ -707,22 +732,42 @@ final class IntegrationContextTests: XCTestCase {
         XCTAssertEqual(key, "idfv")
         XCTAssertEqual(value, validIDFV.lowercased())
 
-        // Case 3: both granted + ATT authorized -> collects both idfa and idfv lowercased
+        // Case 4: attribution granted, advertising NOT granted -> valid idfa skipped cleanly, idfv sent
+        let attrOnlyManager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_dev_attr", environmentOverride: .production,
+            storage: InMemoryPaymentStorage(), client: client,
+            proofStore: InMemoryProofStore(), queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfv: validIDFV)
+        )
+        try await attrOnlyManager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_attr", isAnonymous: false, isCurrent: { true })
+        try await attrOnlyManager.collectDeviceIdentifiers(
+            appUserId: "u_attr", isAnonymous: false, idfa: validIDFA, isCurrent: { true }
+        )
+        let attrOnlyKeys = Set((client.postIntegrationContextCalls.last?.request.commands ?? []).compactMap { cmd -> String? in
+            if case let .setIdentifier(_, _, _, key, _, _, _, _, _) = cmd { return key }
+            return nil
+        })
+        XCTAssertEqual(attrOnlyKeys, ["idfv"])
+
+        // Case 5: both granted + explicit idfa (trimmed/lowercased) -> collects both idfa and idfv
         let bothManager = AppActorIntegrationContextManager(
             apiKey: "pk_test_dev_3", environmentOverride: .production,
             storage: InMemoryPaymentStorage(), client: client,
             proofStore: InMemoryProofStore(), queueCrypto: TestQueueCrypto(),
             queueBlobStore: InMemoryIntegrationQueueBlobStore(),
-            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfa: validIDFA, idfv: validIDFV)
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfv: validIDFV)
         )
         try await bothManager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u3", isAnonymous: false, isCurrent: { true })
         try await bothManager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u3", isAnonymous: false, isCurrent: { true })
-        try await bothManager.collectDeviceIdentifiers(appUserId: "u3", isAnonymous: false, isCurrent: { true })
-        let bothKeys = Set((client.postIntegrationContextCalls.last?.request.commands ?? []).compactMap { cmd -> String? in
-            if case let .setIdentifier(_, _, _, key, _, _, _, _, _) = cmd { return key }
+        try await bothManager.collectDeviceIdentifiers(
+            appUserId: "u3", isAnonymous: false, idfa: "  \(validIDFA.uppercased())  ", isCurrent: { true }
+        )
+        let bothPairs = Dictionary(uniqueKeysWithValues: (client.postIntegrationContextCalls.last?.request.commands ?? []).compactMap { cmd -> (String, String)? in
+            if case let .setIdentifier(_, _, _, key, value, _, _, _, _) = cmd { return (key, value) }
             return nil
         })
-        XCTAssertEqual(bothKeys, ["idfa", "idfv"])
+        XCTAssertEqual(bothPairs, ["idfa": validIDFA.lowercased(), "idfv": validIDFV.lowercased()])
     }
 
     // MARK: 9. Blok 5B Review Fixes
@@ -739,7 +784,6 @@ final class IntegrationContextTests: XCTestCase {
             queueCrypto: TestQueueCrypto(),
             queueBlobStore: queueStore,
             deviceIdentifierProvider: MockDeviceIdentifierProvider(
-                idfa: "11111111-2222-4333-8444-555555555555",
                 idfv: "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
             )
         )
@@ -838,7 +882,12 @@ final class IntegrationContextTests: XCTestCase {
         XCTAssertEqual(afterUnknown.consents["advertising"]?.decision, "unknown")
         XCTAssertFalse(afterUnknown.locallyDeniedPurposes.contains("advertising"))
         let postsBeforeCollect2 = client.postIntegrationContextCalls.count
-        try await manager.collectDeviceIdentifiers(appUserId: "u_inv", isAnonymous: false, isCurrent: { true })
+        try await manager.collectDeviceIdentifiers(
+            appUserId: "u_inv",
+            isAnonymous: false,
+            idfa: "11111111-2222-4333-8444-555555555555",
+            isCurrent: { true }
+        )
         XCTAssertEqual(client.postIntegrationContextCalls.count, postsBeforeCollect2)
         XCTAssertEqual(sessionId, afterUnknown.activeSession?.sessionId)
     }
@@ -1402,14 +1451,6 @@ final class IntegrationContextTests: XCTestCase {
         let queueStore = InMemoryIntegrationQueueBlobStore()
         let validIDFA = "11111111-2222-4333-8444-555555555555"
         let validIDFV = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
-        let idfaBox = OSAllocatedUnfairLock<String?>(initialState: validIDFA)
-
-        struct DynamicDeviceProvider: AppActorDeviceIdentifierProvider {
-            let idfaBox: OSAllocatedUnfairLock<String?>
-            let idfv: String?
-            func trackingAuthorizedIDFA() async -> String? { idfaBox.withLock { $0 } }
-            func vendorIDFV() async -> String? { idfv }
-        }
 
         let manager = AppActorIntegrationContextManager(
             apiKey: "pk_test_w2_idfa_live",
@@ -1419,7 +1460,7 @@ final class IntegrationContextTests: XCTestCase {
             proofStore: InMemoryProofStore(),
             queueCrypto: queueCrypto,
             queueBlobStore: queueStore,
-            deviceIdentifierProvider: DynamicDeviceProvider(idfaBox: idfaBox, idfv: validIDFV)
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfv: validIDFV)
         )
 
         try await manager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u_idfa", isAnonymous: false, isCurrent: { true })
@@ -1430,7 +1471,9 @@ final class IntegrationContextTests: XCTestCase {
             throw AppActorError.networkError(URLError(.notConnectedToInternet))
         }
         do {
-            try await manager.collectDeviceIdentifiers(appUserId: "u_idfa", isAnonymous: false, isCurrent: { true })
+            try await manager.collectDeviceIdentifiers(
+                appUserId: "u_idfa", isAnonymous: false, idfa: validIDFA, isCurrent: { true }
+            )
             XCTFail("Expected network error")
         } catch let error as AppActorError {
             XCTAssertTrue(error.isTransient)
@@ -1446,7 +1489,7 @@ final class IntegrationContextTests: XCTestCase {
             return false
         })
 
-        // Simulate a legacy queued idfa written directly into queueBlobStore; ineligible ATT must drop it on flush.
+        // Simulate a legacy queued idfa written directly into queueBlobStore; flush must drop it.
         let meta = await manager.currentMetadataSnapshot()
         let installId = try XCTUnwrap(meta.installId)
         let sessionId = try XCTUnwrap(meta.activeSession?.sessionId)
@@ -1464,10 +1507,9 @@ final class IntegrationContextTests: XCTestCase {
         let sealedLegacy = try XCTUnwrap(queueCrypto.seal(JSONEncoder().encode([legacyEntry]), cacheKey: "integration-queue-v1:\(projectScope)"))
         try queueStore.write(sealedLegacy)
 
-        idfaBox.withLock { $0 = nil }
         client.postIntegrationContextHandler = nil
         let callsBeforeFlush = client.postIntegrationContextCalls.count
-        try await manager.collectDeviceIdentifiers(appUserId: "u_idfa", isAnonymous: false, isCurrent: { true })
+        try await manager.collectDeviceIdentifiers(appUserId: "u_idfa", isAnonymous: false, idfa: nil, isCurrent: { true })
         let sentDuringFlush = client.postIntegrationContextCalls.dropFirst(callsBeforeFlush).flatMap(\.request.commands)
         XCTAssertFalse(sentDuringFlush.contains { $0.operationId == "op_legacy_idfa" })
         let queueAfterFlush = try await manager.pendingQueueSnapshot()
@@ -1734,7 +1776,7 @@ final class IntegrationContextTests: XCTestCase {
         }
     }
 
-    func testLegacyQueuedIDFADroppedUnconditionallyWhenATTAuthorizedAndAdvertisingGranted() async throws {
+    func testLegacyQueuedIDFADroppedUnconditionallyWhenAdvertisingGranted() async throws {
         let client = MockPaymentClient()
         let queueCrypto = TestQueueCrypto()
         let queueStore = InMemoryIntegrationQueueBlobStore()
@@ -1749,7 +1791,7 @@ final class IntegrationContextTests: XCTestCase {
             proofStore: InMemoryProofStore(),
             queueCrypto: queueCrypto,
             queueBlobStore: queueStore,
-            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfa: validIDFA, idfv: validIDFV)
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfv: validIDFV)
         )
 
         try await manager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u_w3_idfa", isAnonymous: false, isCurrent: { true })
@@ -1784,7 +1826,7 @@ final class IntegrationContextTests: XCTestCase {
         XCTAssertTrue(remainingQueue.isEmpty)
     }
 
-    func testPrivacyManifestDisablesTrackingWithoutTrackingDomainsKey() throws {
+    func testPrivacyManifestMatchesRevenueCatPosture() throws {
         let manifestURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -1794,6 +1836,21 @@ final class IntegrationContextTests: XCTestCase {
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         XCTAssertEqual(plist["NSPrivacyTracking"] as? Bool, false)
         XCTAssertNil(plist["NSPrivacyTrackingDomains"])
+
+        let collected = try XCTUnwrap(plist["NSPrivacyCollectedDataTypes"] as? [[String: Any]])
+        XCTAssertEqual(collected.count, 1)
+        XCTAssertEqual(collected[0]["NSPrivacyCollectedDataType"] as? String, "NSPrivacyCollectedDataTypePurchaseHistory")
+        XCTAssertEqual(collected[0]["NSPrivacyCollectedDataTypeLinked"] as? Bool, false)
+        XCTAssertEqual(collected[0]["NSPrivacyCollectedDataTypeTracking"] as? Bool, false)
+        XCTAssertEqual(
+            collected[0]["NSPrivacyCollectedDataTypePurposes"] as? [String],
+            ["NSPrivacyCollectedDataTypePurposeAppFunctionality"]
+        )
+
+        let accessed = try XCTUnwrap(plist["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        XCTAssertEqual(accessed.count, 1)
+        XCTAssertEqual(accessed[0]["NSPrivacyAccessedAPIType"] as? String, "NSPrivacyAccessedAPICategoryUserDefaults")
+        XCTAssertEqual(accessed[0]["NSPrivacyAccessedAPITypeReasons"] as? [String], ["CA92.1"])
     }
 
     func testLogoutNarrowingProofWriteFailureFlushesViaActiveProofSlotBeforeNextSession() async throws {

@@ -61,18 +61,20 @@ extension AppActor {
 
     /// Opt-in collection of eligible Apple device identifiers (`idfa` and `idfv`).
     ///
-    /// Never prompts for ATT authorization. Reads `idfa` only when `advertising` consent
-    /// is granted and ATT status is `.authorized`; reads `idfv` only when `attribution`
-    /// consent is granted. No-op when neither identifier is eligible.
+    /// Never requests tracking authorization or reads advertising identifiers automatically.
+    /// Pass an explicitly authorized `idfa` UUID string to live-send it when `advertising`
+    /// consent is granted (the all-zero UUID is skipped as ineligible; malformed non-UUID
+    /// strings throw a validation error). Reads `idfv` only when `attribution` consent is
+    /// granted. No-op when neither identifier is eligible.
     ///
-    /// Host apps calling this method with ATT authorized for ad-network tracking must declare
-    /// `NSPrivacyTracking`, the relevant tracking domains, and App Store privacy nutrition labels
-    /// in the host app's own privacy manifest.
-    public func collectDeviceIdentifiers() async throws {
+    /// Host apps passing an ATT-authorized IDFA must declare tracking and IDFA usage
+    /// in their own App Store privacy manifest and privacy nutrition labels.
+    public func collectDeviceIdentifiers(idfa: String? = nil) async throws {
         let context = try captureIntegrationCallContext()
         try await context.manager.collectDeviceIdentifiers(
             appUserId: context.appUserId,
             isAnonymous: context.isAnonymous,
+            idfa: idfa,
             isCurrent: context.isCurrent
         )
     }
