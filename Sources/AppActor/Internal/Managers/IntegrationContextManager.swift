@@ -379,7 +379,9 @@ actor AppActorIntegrationContextManager {
         await serializedNoThrow {
             guard !self.isReset else { return }
             self.freshlyMintedAnonymousBox.set(nil)
-            self.proofStore.deleteProof(account: self.activeProofAccount)
+            if self.metadata.narrowingSession?.usesActiveProofSlot != true {
+                self.proofStore.deleteProof(account: self.activeProofAccount)
+            }
             self.metadata.activeSession = nil
             self.metadata.stateUserId = newUserId
             self.metadata.consents = [:]
@@ -1061,7 +1063,23 @@ actor AppActorIntegrationContextManager {
             try await ensureCurrent(isCurrent)
             let loaded = try loadQueue()
             // Unconditionally drop any legacy persisted `idfa` entry; IDFA is live-send only.
-            let sanitized = loaded.filter { !Self.isLiveOnlyAdvertisingDeviceId($0.command) }
+            // Defense in depth: also drop any queued set_identifier or set_consent(granted)
+            // for a purpose currently in locallyDeniedPurposes if denial cleanup was interrupted.
+            let sanitized = loaded.filter { entry in
+                if Self.isLiveOnlyAdvertisingDeviceId(entry.command) {
+                    return false
+                }
+                if metadata.stateUserId == appUserId,
+                   entry.userId == appUserId,
+                   !entry.isNarrowing,
+                   !metadata.locallyDeniedPurposes.isEmpty,
+                   let purpose = entry.purpose ?? Self.commandPurpose(entry.command),
+                   metadata.locallyDeniedPurposes.contains(purpose),
+                   Self.isSetIdentifier(entry.command) || Self.isSetConsentGranted(entry.command) {
+                    return false
+                }
+                return true
+            }
             let coalescedResult = Self.coalesceClearCommands(sanitized)
             if sanitized.count != loaded.count || !coalescedResult.removedOperationIds.isEmpty {
                 try saveQueue(coalescedResult.commands)
@@ -1482,7 +1500,6 @@ actor AppActorIntegrationContextManager {
         proofStore.deleteProof(account: activeProofAccount)
         metadata.activeSession = nil
         metadata.consents = [:]
-        metadata.locallyDeniedPurposes = []
         metadata.identifierServerVersions = [:]
         dropNonNarrowingCommands(forUserId: userId)
         persistMetadata()

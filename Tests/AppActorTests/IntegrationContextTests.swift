@@ -1898,4 +1898,191 @@ final class IntegrationContextTests: XCTestCase {
         XCTAssertNil(afterNext.narrowingSession)
         XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_w3_next_1234567890")
     }
+
+    // MARK: 11. Surgical Follow-Up Fixes
+
+    func testVerified403PreservesLocallyDeniedPurposesForSameUserAcrossReseed() async throws {
+        let client = MockPaymentClient()
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_fix1_403_deny",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore()
+        )
+
+        try await manager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u_fix1", isAnonymous: false, isCurrent: { true })
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_fix1", isAnonymous: false, isCurrent: { true })
+        try await manager.setConsent(purpose: .advertising, decision: .denied, appUserId: "u_fix1", isAnonymous: false, isCurrent: { true })
+
+        client.postIntegrationContextHandler = { _, _, _ in
+            throw AppActorError.serverError(
+                httpStatus: 403, code: "FORBIDDEN", message: "Invalid session",
+                details: nil, requestId: "r_fix1_403", isSignatureVerified: true
+            )
+        }
+        do {
+            try await manager.setIdentifiers([.appsFlyerId: "af_403"], appUserId: "u_fix1", isAnonymous: false, isCurrent: { true })
+            XCTFail("Expected 403")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.httpStatus, 403)
+        }
+
+        let after403 = await manager.currentMetadataSnapshot()
+        XCTAssertNil(after403.activeSession)
+        XCTAssertTrue(after403.locallyDeniedPurposes.contains("advertising"))
+
+        // Re-seed a new session for the same user where server reports advertising=granted.
+        let sessionsBefore = client.createIntegrationSessionCalls.count
+        client.getIntegrationContextHandler = { _, installId, _ in
+            IntegrationContextStateResponseDTO(
+                schemaVersion: 1, installId: installId,
+                consents: [
+                    "advertising": IntegrationConsentSnapshotDTO(purpose: "advertising", decision: "granted", policyVersion: "id-p1", version: 5),
+                    "attribution": IntegrationConsentSnapshotDTO(purpose: "attribution", decision: "granted", policyVersion: "id-p1", version: 2)
+                ],
+                identifiers: []
+            )
+        }
+        client.postIntegrationContextHandler = nil
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_fix1", isAnonymous: false, isCurrent: { true })
+        XCTAssertEqual(client.createIntegrationSessionCalls.count, sessionsBefore + 1)
+
+        let afterReseed = await manager.currentMetadataSnapshot()
+        XCTAssertTrue(afterReseed.locallyDeniedPurposes.contains("advertising"))
+        do {
+            try await manager.setIdentifiers([.metaFbc: "fbc_blocked_after_403"], appUserId: "u_fix1", isAnonymous: false, isCurrent: { true })
+            XCTFail("Expected CONSENT_DENIED")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_DENIED")
+        }
+    }
+
+    func testLogoutProofWriteFailureFollowedByLoginPreservesActiveProofAndFlushesNarrowing() async throws {
+        let client = MockPaymentClient()
+        let proofStore = InMemoryProofStore()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let events = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let projectScope = AppActorCacheResource.apiKeyHash("pk_test_fix2_logout_login")
+        let activeAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "active")
+
+        client.createIntegrationSessionHandler = { userId, req in
+            if userId == "u_fix2_next" {
+                let activeBeforeNext = try? proofStore.readProof(account: activeAccount)
+                events.withLock { $0.append("createSession:\(userId):activeNil=\(activeBeforeNext == nil)") }
+            }
+            return IntegrationSessionResponseDTO(
+                sessionId: "sess_\(userId)", installId: req.installId, environment: req.environment,
+                status: "active", installProof: "proof_\(userId)_1234567890", createdAt: nil
+            )
+        }
+        client.postIntegrationContextHandler = { userId, req, proof in
+            let opIds = req.commands.map(\.operationId).joined(separator: ",")
+            events.withLock { $0.append("post:\(userId):\(proof):\(opIds)") }
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: req.commands.map { cmd in
+                    let isConsent: Bool
+                    if case .setConsent = cmd { isConsent = true } else { isConsent = false }
+                    return IntegrationContextItemResultDTO(
+                        operationId: cmd.operationId, kind: isConsent ? "set_consent" : "clear_identifier",
+                        scopeKind: isConsent ? "user" : "install", scopeId: isConsent ? userId : req.installId,
+                        key: isConsent ? nil : "appsflyer_id", purpose: isConsent ? "attribution" : nil,
+                        clientSeq: isConsent ? nil : 10, version: 1,
+                        currentServerVersion: nil, currentConsentVersion: nil,
+                        status: "applied", reason: nil,
+                        currentConsent: isConsent
+                            ? IntegrationConsentSnapshotDTO(purpose: "attribution", decision: "granted", policyVersion: "id-p1", version: 1)
+                            : nil
+                    )
+                }
+            )
+        }
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_fix2_logout_login",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: proofStore,
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: queueStore
+        )
+
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_fix2_out", isAnonymous: false, isCurrent: { true })
+        let outMeta = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(outMeta.installId)
+        let outSessionId = try XCTUnwrap(outMeta.activeSession?.sessionId)
+
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_fix2_out", installId: installId, sessionId: outSessionId,
+            environment: .production, isNarrowing: false, purpose: "attribution",
+            command: .clearIdentifier(
+                operationId: "op_fix2_narrow", scopeKind: "install", scopeId: installId,
+                key: "appsflyer_id", clientSeq: 10, observedAt: "2026-12-23T00:00:01.000Z"
+            )
+        ))
+
+        proofStore.failWrites = true
+        await manager.handleLogout(appUserId: "u_fix2_out")
+        proofStore.failWrites = false
+
+        // Simulate subsequent logIn (previousId is the anonymous ID minted on logout).
+        await manager.handleIdentityChanged(previousUserId: "appactor-anon-after-logout", newUserId: "u_fix2_next")
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_fix2_out_1234567890")
+
+        events.withLock { $0.removeAll() }
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_fix2_next", isAnonymous: false, isCurrent: { true })
+
+        let observedEvents = events.withLock { $0 }
+        XCTAssertEqual(observedEvents.first, "post:u_fix2_out:proof_u_fix2_out_1234567890:op_fix2_narrow")
+        XCTAssertTrue(observedEvents.contains("createSession:u_fix2_next:activeNil=true"))
+        let afterNext = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterNext.narrowingSession)
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_fix2_next_1234567890")
+    }
+
+    func testQueuedSetIdentifierForLocallyDeniedPurposeIsDroppedDuringFlush() async throws {
+        let client = MockPaymentClient()
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_fix3_flush_drop",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore()
+        )
+
+        try await manager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u_fix3", isAnonymous: false, isCurrent: { true })
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_fix3", isAnonymous: false, isCurrent: { true })
+        try await manager.setConsent(purpose: .advertising, decision: .denied, appUserId: "u_fix3", isAnonymous: false, isCurrent: { true })
+
+        let meta = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(meta.installId)
+        let sessionId = try XCTUnwrap(meta.activeSession?.sessionId)
+        XCTAssertTrue(meta.locallyDeniedPurposes.contains("advertising"))
+
+        // Simulate a queued set_identifier surviving an interrupted cleanup after local denial.
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_fix3", installId: installId, sessionId: sessionId,
+            environment: .production, isNarrowing: false, purpose: "advertising",
+            command: .setIdentifier(
+                operationId: "op_denied_set_id", scopeKind: "install", scopeId: installId,
+                key: "meta_fbc", value: "fb.1.1234567890", clientSeq: 50,
+                expectedConsentVersion: 1, expectedServerVersion: nil,
+                observedAt: "2026-12-23T00:00:00.000Z"
+            )
+        ))
+
+        let callsBeforeFlush = client.postIntegrationContextCalls.count
+        try await manager.setIdentifiers([.appsFlyerId: "af_flush_trigger"], appUserId: "u_fix3", isAnonymous: false, isCurrent: { true })
+
+        let sentCommands = client.postIntegrationContextCalls.dropFirst(callsBeforeFlush).flatMap(\.request.commands)
+        XCTAssertFalse(sentCommands.contains { $0.operationId == "op_denied_set_id" })
+        let remainingQueue = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(remainingQueue.isEmpty)
+    }
 }
