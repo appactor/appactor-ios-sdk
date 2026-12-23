@@ -101,6 +101,11 @@ public struct AppActorPaymentConfiguration: Sendable {
         /// Set to a specific level (e.g. `.debug`) to escalate logging for payment mode.
         public var logLevel: AppActorLogLevel?
 
+        /// Optional explicit environment override for integration context sessions.
+        /// When `nil`, the SDK resolves from verified `AppTransaction.shared`, then
+        /// receipt filename, falling back to `.production`.
+        public var integrationEnvironment: AppActorIntegrationEnvironment?
+
         /// Canonical wrapper-platform metadata for bridge/plugin consumers.
         public var platformInfo: AppActorPlatformInfo?
 
@@ -132,9 +137,11 @@ public struct AppActorPaymentConfiguration: Sendable {
             logLevel: AppActorLogLevel? = nil,
             platformInfo: AppActorPlatformInfo? = nil,
             platformFlavor: String? = nil,
-            platformVersion: String? = nil
+            platformVersion: String? = nil,
+            integrationEnvironment: AppActorIntegrationEnvironment? = nil
         ) {
             self.logLevel = logLevel
+            self.integrationEnvironment = integrationEnvironment
             if let platformInfo {
                 self.platformInfo = platformInfo
             } else if let platformFlavor, !platformFlavor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

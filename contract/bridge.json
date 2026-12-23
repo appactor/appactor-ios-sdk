@@ -17,6 +17,38 @@
       "payload": {
         "phone_number": null
       }
+    },
+    {
+      "method": "set_integration_consent",
+      "payload": {
+        "purpose": "attribution",
+        "decision": "granted"
+      }
+    },
+    {
+      "method": "set_integration_identifier",
+      "payload": {
+        "identifier": "appsflyer_id",
+        "value": "af123"
+      }
+    },
+    {
+      "method": "set_integration_identifiers",
+      "payload": {
+        "identifiers": {
+          "appsflyer_id": "af123"
+        }
+      }
+    },
+    {
+      "method": "clear_integration_identifier",
+      "payload": {
+        "identifier": "appsflyer_id"
+      }
+    },
+    {
+      "method": "collect_device_identifiers",
+      "payload": {}
     }
   ],
   "errors": [

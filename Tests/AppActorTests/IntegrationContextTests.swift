@@ -1,0 +1,725 @@
+import CryptoKit
+import Foundation
+import XCTest
+import os
+@testable import AppActor
+
+// MARK: - Test Doubles
+
+private final class InMemoryProofStore: AppActorIntegrationProofStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: String] = [:]
+    var failWrites = false
+    var failReads = false
+
+    func readProof(account: String) throws -> String? {
+        try lock.withLock {
+            if failReads {
+                throw AppActorError.clientError(kind: .notAvailable, code: "KEYCHAIN_UNAVAILABLE", message: "Keychain locked")
+            }
+            return entries[account]
+        }
+    }
+
+    func writeProof(_ proof: String, account: String) throws {
+        try lock.withLock {
+            if failWrites {
+                throw AppActorError.clientError(kind: .notAvailable, code: "KEYCHAIN_UNAVAILABLE", message: "Keychain locked")
+            }
+            entries[account] = proof
+        }
+    }
+
+    func deleteProof(account: String) {
+        lock.withLock { _ = entries.removeValue(forKey: account) }
+    }
+
+    var allValues: [String] {
+        lock.withLock { Array(entries.values) }
+    }
+
+    var isEmpty: Bool {
+        lock.withLock { entries.isEmpty }
+    }
+}
+
+private final class TestQueueCrypto: AppActorIntegrationQueueCrypto, @unchecked Sendable {
+    private let key = SymmetricKey(size: .bits256)
+    var simulateKeyUnavailable = false
+
+    func seal(_ plaintext: Data, cacheKey: String) -> Data? {
+        guard !simulateKeyUnavailable,
+              let box = try? AES.GCM.seal(plaintext, using: key, authenticating: Data(cacheKey.utf8)),
+              let combined = box.combined else {
+            return nil
+        }
+        return Data("TENC".utf8) + combined
+    }
+
+    func openResult(_ ciphertext: Data, cacheKey: String) -> AppActorCacheCryptoOpenResult {
+        guard !simulateKeyUnavailable else { return .keyUnavailable }
+        let magic = Data("TENC".utf8)
+        guard ciphertext.starts(with: magic),
+              let box = try? AES.GCM.SealedBox(combined: ciphertext.dropFirst(magic.count)),
+              let opened = try? AES.GCM.open(box, using: key, authenticating: Data(cacheKey.utf8)) else {
+            return .corruptedOrTampered
+        }
+        return .opened(opened)
+    }
+}
+
+private struct MockDeviceIdentifierProvider: AppActorDeviceIdentifierProvider {
+    let idfa: String?
+    let idfv: String?
+
+    func trackingAuthorizedIDFA() async -> String? { idfa }
+    func vendorIDFV() async -> String? { idfv }
+}
+
+private final class IntegrationURLProtocol: URLProtocol {
+    static let lock = NSLock()
+    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    static var capturedRequests: [URLRequest] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let handler = Self.lock.withLock { () -> ((URLRequest) throws -> (HTTPURLResponse, Data))? in
+            Self.capturedRequests.append(request)
+            return Self.handler
+        }
+        do {
+            guard let handler else { throw URLError(.badServerResponse) }
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+
+    static func reset() {
+        lock.withLock {
+            handler = nil
+            capturedRequests = []
+        }
+    }
+}
+
+// MARK: - Tests
+
+@MainActor
+final class IntegrationContextTests: XCTestCase {
+
+    override func tearDown() async throws {
+        IntegrationURLProtocol.reset()
+        await AppActor.shared.reset()
+        try await super.tearDown()
+    }
+
+    // MARK: 1. Validation
+
+    func testIdentifierEnumContainsExact16DeveloperSettableKeys() {
+        let keys = Set(AppActorIntegrationIdentifier.allCases.map(\.rawValue))
+        XCTAssertEqual(keys.count, 16)
+        XCTAssertFalse(keys.contains("idfa"))
+        XCTAssertFalse(keys.contains("idfv"))
+        XCTAssertFalse(keys.contains("gps_adid"))
+        XCTAssertFalse(keys.contains("meta_external_id"))
+        XCTAssertTrue(keys.contains("appsflyer_id"))
+        XCTAssertTrue(keys.contains("meta_fbc"))
+        XCTAssertTrue(keys.contains("posthog_distinct_id"))
+        XCTAssertTrue(keys.contains("amplitude_user_id"))
+    }
+
+    func testValidationEnforcesCapsUtf8BytesBannedValuesAndControlChars() {
+        // Caps
+        XCTAssertNoThrow(try AppActorIntegrationValidation.validateValue(String(repeating: "a", count: 128), for: .appsFlyerId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue(String(repeating: "a", count: 129), for: .appsFlyerId))
+        XCTAssertNoThrow(try AppActorIntegrationValidation.validateValue(String(repeating: "a", count: 512), for: .metaFbc))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue(String(repeating: "a", count: 513), for: .metaFbc))
+        XCTAssertNoThrow(try AppActorIntegrationValidation.validateValue(String(repeating: "a", count: 256), for: .mixpanelDistinctId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue(String(repeating: "a", count: 257), for: .mixpanelDistinctId))
+
+        // PostHog 200 UTF-8 bytes limit (51 * 4 = 204 UTF-8 bytes, 102 UTF-16 code units)
+        let emoji51 = String(repeating: "😀", count: 51)
+        XCTAssertLessThanOrEqual(emoji51.utf16.count, 200)
+        XCTAssertGreaterThan(emoji51.utf8.count, 200)
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue(emoji51, for: .postHogDistinctId))
+        XCTAssertNoThrow(try AppActorIntegrationValidation.validateValue(String(repeating: "😀", count: 50), for: .postHogDistinctId))
+
+        // Banned placeholders (case-insensitive)
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("Anonymous", for: .postHogDistinctId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("[Object Object]", for: .postHogDistinctId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("00000000-0000-0000-0000-000000000000", for: .mixpanelDistinctId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("<NIL>", for: .mixpanelDistinctId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("N/A", for: .amplitudeDeviceId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("-1", for: .amplitudeUserId))
+
+        // Empty, whitespace, control & format chars
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("", for: .appsFlyerId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("a b", for: .appsFlyerId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("a\nb", for: .appsFlyerId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("a\u{200B}b", for: .appsFlyerId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("\u{FEFF}abc", for: .appsFlyerId))
+        XCTAssertThrowsError(try AppActorIntegrationValidation.validateValue("a\u{00A0}b", for: .appsFlyerId))
+
+        // Device UUID validation
+        XCTAssertNil(AppActorIntegrationValidation.validatedDeviceUUID("00000000-0000-0000-0000-000000000000"))
+        XCTAssertNil(AppActorIntegrationValidation.validatedDeviceUUID("not-a-uuid"))
+        XCTAssertEqual(
+            AppActorIntegrationValidation.validatedDeviceUUID("ABCDEF01-2345-6789-ABCD-EF0123456789"),
+            "abcdef01-2345-6789-abcd-ef0123456789"
+        )
+    }
+
+    // MARK: 2. Consent Gating & Keychain Secrecy
+
+    func testSetIdentifierRequiresGrantedConsentAndFailsClosedWithoutKeychain() async throws {
+        let client = MockPaymentClient()
+        let storage = InMemoryPaymentStorage()
+        let proofStore = InMemoryProofStore()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let config = AppActorPaymentConfiguration(apiKey: "pk_test_int_consent", appUserId: "user_1")
+        AppActor.shared.configureForTesting(
+            config: config, client: client, storage: storage,
+            integrationProofStore: proofStore, integrationQueueStore: queueStore
+        )
+
+        // Unknown consent throws without auto-granting or sending set_identifier
+        do {
+            try await AppActor.shared.setIntegrationIdentifier(.appsFlyerId, value: "af_123")
+            XCTFail("Expected CONSENT_UNKNOWN")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_UNKNOWN")
+        }
+        XCTAssertEqual(client.postIntegrationContextCalls.count, 0)
+
+        // Empty map rejected before network call
+        do {
+            try await AppActor.shared.setIntegrationIdentifiers([:])
+            XCTFail("Expected validation error")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .validation)
+        }
+
+        // Granted consent stores proof only in proofStore, never in UserDefaults metadata
+        try await AppActor.shared.setIntegrationConsent(.attribution, decision: .granted)
+        let metadataRaw = storage.allKeys().compactMap { storage.string(forKey: $0) }.joined(separator: " ")
+        XCTAssertFalse(metadataRaw.contains("mock_install_proof_secret_1234567890"))
+        XCTAssertTrue(proofStore.allValues.contains("mock_install_proof_secret_1234567890"))
+
+        // Denied consent blocks future identifier writes
+        try await AppActor.shared.setIntegrationConsent(.attribution, decision: .denied)
+        do {
+            try await AppActor.shared.setIntegrationIdentifier(.appsFlyerId, value: "af_456")
+            XCTFail("Expected CONSENT_DENIED")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_DENIED")
+        }
+
+        // Keychain failure fails closed
+        await AppActor.shared.reset()
+        proofStore.failWrites = true
+        AppActor.shared.configureForTesting(
+            config: config, client: client, storage: storage,
+            integrationProofStore: proofStore, integrationQueueStore: queueStore
+        )
+        do {
+            try await AppActor.shared.setIntegrationConsent(.attribution, decision: .granted)
+            XCTFail("Expected KEYCHAIN_UNAVAILABLE")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "KEYCHAIN_UNAVAILABLE")
+        }
+    }
+
+    // MARK: 3. responseLogger Redaction & Nonce Signing Enforcement
+
+    func testPaymentClientRedactsSessionResponseFromLoggerAndEnforcesSigning() async throws {
+        let secretProof = "super_secret_install_proof_NEVER_LOG"
+        let loggedBodies = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [IntegrationURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let client = AppActorPaymentClient(
+            baseURL: URL(string: "https://api.test.appactor.com")!,
+            apiKey: "pk_test_redact",
+            session: session,
+            maxRetries: 1,
+            verifySignatures: true,
+            requireSignatures: true,
+            responseLogger: { path, _, body in
+                loggedBodies.withLock { $0.append("\(path):\(String(decoding: body, as: UTF8.self))") }
+            }
+        )
+
+        // Unsigned 201 on /sessions must be rejected (nonce-required, zero exemptions)
+        IntegrationURLProtocol.handler = { request in
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "X-AppActor-Nonce"))
+            let body = """
+            {"data":{"sessionId":"s1","installId":"inst_1","environment":"production","status":"active","installProof":"\(secretProof)","createdAt":"2026-12-23T00:00:00.000Z"},"requestId":"r1"}
+            """
+            let response = HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (response, Data(body.utf8))
+        }
+
+        do {
+            _ = try await client.createIntegrationSession(
+                appUserId: "user_1",
+                request: IntegrationSessionCreateRequest(installId: "inst_1", environment: "production")
+            )
+            XCTFail("Expected signatureMissing on unsigned /sessions response")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.kind, .signatureMissing)
+        }
+        XCTAssertTrue(loggedBodies.withLock { $0.isEmpty })
+        XCTAssertTrue(AppActorPaymentClient.shouldRedactResponseLogger(path: "/v1/payment/users/u1/integration-context/sessions"))
+        XCTAssertFalse(AppActorPaymentClient.shouldRedactResponseLogger(path: "/v1/payment/users/u1/integration-context"))
+    }
+
+    // MARK: 4. First-time Anonymous 404, 409, and 503 Retry Semantics
+
+    func testFirstTimeAnonymous404BootstrapsCustomerAndRetriesOnce() async throws {
+        let client = MockPaymentClient()
+        let storage = InMemoryPaymentStorage()
+        let proofStore = InMemoryProofStore()
+        var sessionAttempts = 0
+        client.createIntegrationSessionHandler = { userId, req in
+            sessionAttempts += 1
+            if sessionAttempts == 1 {
+                throw AppActorError.serverError(
+                    httpStatus: 404, code: "NOT_FOUND", message: "User not found",
+                    details: nil, requestId: "r1", isSignatureVerified: true
+                )
+            }
+            return IntegrationSessionResponseDTO(
+                sessionId: "sess_1", installId: req.installId, environment: req.environment,
+                status: "active", installProof: "proof_1234567890abcdef", createdAt: nil
+            )
+        }
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_anon404",
+            environmentOverride: .production,
+            storage: storage,
+            client: client,
+            proofStore: proofStore,
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            sleepProvider: { _ in }
+        )
+
+        try await manager.setConsent(
+            purpose: .attribution, decision: .granted,
+            appUserId: "appactor-anon-abc", isAnonymous: true, isCurrent: { true }
+        )
+        XCTAssertEqual(sessionAttempts, 2)
+        XCTAssertEqual(client.getCustomerCalls.count, 1)
+        XCTAssertNil(client.getCustomerCalls[0].eTag)
+
+        // Identified user 404 must NOT trigger GET /v1/customers
+        await manager.handleIdentityChanged(previousUserId: "appactor-anon-abc", newUserId: "real_user_1")
+        client.createIntegrationSessionHandler = { _, _ in
+            throw AppActorError.serverError(
+                httpStatus: 404, code: "NOT_FOUND", message: "User not found",
+                details: nil, requestId: "r2", isSignatureVerified: true
+            )
+        }
+        do {
+            try await manager.setConsent(
+                purpose: .attribution, decision: .granted,
+                appUserId: "real_user_1", isAnonymous: false, isCurrent: { true }
+            )
+            XCTFail("Expected 404")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.httpStatus, 404)
+        }
+        XCTAssertEqual(client.getCustomerCalls.count, 1)
+    }
+
+    func testAliasNotCanonical409AndBusy503RetryAfter() async throws {
+        let client = MockPaymentClient()
+        let sleepDelays = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
+        var busyCount = 0
+
+        client.createIntegrationSessionHandler = { _, req in
+            busyCount += 1
+            if busyCount == 1 {
+                throw AppActorError.serverError(
+                    httpStatus: 503, code: "INTEGRATION_CONTEXT_BUSY", message: "Busy",
+                    details: nil, requestId: "r_busy", retryAfterSeconds: 2.0, isSignatureVerified: false
+                )
+            }
+            if busyCount == 2 {
+                throw AppActorError.serverError(
+                    httpStatus: 409, code: "CONFLICT", message: "Raced",
+                    details: nil, requestId: "r_race", isSignatureVerified: true
+                )
+            }
+            return IntegrationSessionResponseDTO(
+                sessionId: "sess_ok", installId: req.installId, environment: req.environment,
+                status: "active", installProof: "proof_retry_1234567890", createdAt: nil
+            )
+        }
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_retries",
+            environmentOverride: .sandbox,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            sleepProvider: { seconds in sleepDelays.withLock { $0.append(seconds) } },
+            jitterProvider: { 0.0 }
+        )
+
+        try await manager.setConsent(
+            purpose: .attribution, decision: .granted,
+            appUserId: "user_retry", isAnonymous: false, isCurrent: { true }
+        )
+        XCTAssertEqual(busyCount, 3)
+        XCTAssertEqual(sleepDelays.withLock { $0 }, [2.0])
+
+        // 409 ALIAS_NOT_CANONICAL throws clearly without retry
+        await manager.handleIdentityChanged(previousUserId: "user_retry", newUserId: "alias_user")
+        var aliasCalls = 0
+        client.createIntegrationSessionHandler = { _, _ in
+            aliasCalls += 1
+            throw AppActorError.serverError(
+                httpStatus: 409, code: "ALIAS_NOT_CANONICAL", message: "Alias",
+                details: nil, requestId: "r_alias", isSignatureVerified: true
+            )
+        }
+        do {
+            try await manager.setConsent(
+                purpose: .attribution, decision: .granted,
+                appUserId: "alias_user", isAnonymous: false, isCurrent: { true }
+            )
+            XCTFail("Expected ALIAS_NOT_CANONICAL")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "ALIAS_NOT_CANONICAL")
+        }
+        XCTAssertEqual(aliasCalls, 1)
+    }
+
+    // MARK: 5. Conflicts, Terminal Results & Clear
+
+    func testConsentAndIdentifierConflictsAndTerminalErrors() async throws {
+        let client = MockPaymentClient()
+        let queueCrypto = TestQueueCrypto()
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_conflicts",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: queueCrypto,
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            sleepProvider: { _ in }
+        )
+
+        // 1. consent_version_conflict adopts authoritative state (denied v5) and does NOT replay
+        client.postIntegrationContextHandler = { userId, req, _ in
+            let cmd = req.commands[0]
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: [IntegrationContextItemResultDTO(
+                    operationId: cmd.operationId, kind: "set_consent", scopeKind: "user", scopeId: userId,
+                    key: nil, purpose: "attribution", clientSeq: nil, version: 5,
+                    currentServerVersion: nil, currentConsentVersion: nil,
+                    status: "conflict", reason: "consent_version_conflict",
+                    currentConsent: IntegrationConsentSnapshotDTO(purpose: "attribution", decision: "denied", policyVersion: "id-p1", version: 5)
+                )]
+            )
+        }
+        do {
+            try await manager.setConsent(
+                purpose: .attribution, decision: .granted,
+                appUserId: "u_conflict", isAnonymous: false, isCurrent: { true }
+            )
+            XCTFail("Expected CONSENT_VERSION_CONFLICT")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_VERSION_CONFLICT")
+        }
+        let metaAfterConsentConflict = await manager.currentMetadataSnapshot()
+        XCTAssertEqual(metaAfterConsentConflict.consents["attribution"]?.decision, "denied")
+        XCTAssertEqual(metaAfterConsentConflict.consents["attribution"]?.version, 5)
+        let queueAfterConsentConflict = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queueAfterConsentConflict.isEmpty)
+
+        // 2. Grant attribution so we can test identifier conflicts
+        client.postIntegrationContextHandler = nil
+        try await manager.setConsent(
+            purpose: .attribution, decision: .granted,
+            appUserId: "u_conflict", isAnonymous: false, isCurrent: { true }
+        )
+
+        // 3. consent_version_mismatch refreshes via GET without replaying
+        let getsBefore = client.getIntegrationContextCalls.count
+        client.getIntegrationContextHandler = { _, installId, _ in
+            IntegrationContextStateResponseDTO(
+                schemaVersion: 1, installId: installId,
+                consents: [
+                    "attribution": IntegrationConsentSnapshotDTO(
+                        purpose: "attribution", decision: "granted", policyVersion: "id-p1", version: 9
+                    )
+                ],
+                identifiers: []
+            )
+        }
+        client.postIntegrationContextHandler = { userId, req, _ in
+            let cmd = req.commands[0]
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: [IntegrationContextItemResultDTO(
+                    operationId: cmd.operationId, kind: "set_identifier", scopeKind: "install", scopeId: req.installId,
+                    key: "appsflyer_id", purpose: nil, clientSeq: 1, version: nil,
+                    currentServerVersion: nil, currentConsentVersion: 9,
+                    status: "conflict", reason: "consent_version_mismatch", currentConsent: nil
+                )]
+            )
+        }
+        do {
+            try await manager.setIdentifiers(
+                [.appsFlyerId: "af_1"], appUserId: "u_conflict", isAnonymous: false, isCurrent: { true }
+            )
+            XCTFail("Expected CONSENT_VERSION_MISMATCH")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_VERSION_MISMATCH")
+        }
+        XCTAssertEqual(client.getIntegrationContextCalls.count, getsBefore + 1)
+        let queueAfterMismatch = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queueAfterMismatch.isEmpty)
+
+        // 4. version_conflict adopts currentServerVersion
+        client.postIntegrationContextHandler = { userId, req, _ in
+            let cmd = req.commands[0]
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: [IntegrationContextItemResultDTO(
+                    operationId: cmd.operationId, kind: "set_identifier", scopeKind: "user", scopeId: userId,
+                    key: "appmetrica_profile_id", purpose: nil, clientSeq: 2, version: 7,
+                    currentServerVersion: 7, currentConsentVersion: nil,
+                    status: "conflict", reason: "version_conflict", currentConsent: nil
+                )]
+            )
+        }
+        do {
+            try await manager.setIdentifiers(
+                [.appMetricaProfileId: "prof_1"], appUserId: "u_conflict", isAnonymous: false, isCurrent: { true }
+            )
+            XCTFail("Expected IDENTIFIER_VERSION_CONFLICT")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "IDENTIFIER_VERSION_CONFLICT")
+        }
+        let metaAfterVerConflict = await manager.currentMetadataSnapshot()
+        XCTAssertEqual(metaAfterVerConflict.identifierServerVersions["user:u_conflict:appmetrica_profile_id"], 7)
+
+        // 5. Terminal rejected item (server_trusted_locked) drops from queue and throws
+        client.postIntegrationContextHandler = { _, req, _ in
+            let cmd = req.commands[0]
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: [IntegrationContextItemResultDTO(
+                    operationId: cmd.operationId, kind: "set_identifier", scopeKind: "install", scopeId: req.installId,
+                    key: "appsflyer_id", purpose: nil, clientSeq: 3, version: nil,
+                    currentServerVersion: nil, currentConsentVersion: nil,
+                    status: "rejected", reason: "server_trusted_locked", currentConsent: nil
+                )]
+            )
+        }
+        do {
+            try await manager.setIdentifiers(
+                [.appsFlyerId: "af_locked"], appUserId: "u_conflict", isAnonymous: false, isCurrent: { true }
+            )
+            XCTFail("Expected SERVER_TRUSTED_LOCKED")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "SERVER_TRUSTED_LOCKED")
+        }
+        let queueAfterLocked = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queueAfterLocked.isEmpty)
+    }
+
+    // MARK: 6. Logout Narrowing, Login Invalidation & Reset
+
+    func testLogoutWithoutSessionSendsZeroRequestsAndOfflineLogoutNarrowingPreservesClearOnly() async throws {
+        let client = MockPaymentClient()
+        let storage = InMemoryPaymentStorage()
+        let proofStore = InMemoryProofStore()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let config = AppActorPaymentConfiguration(apiKey: "pk_test_lifecycle", appUserId: "user_a")
+        AppActor.shared.configureForTesting(
+            config: config, client: client, storage: storage,
+            integrationProofStore: proofStore, integrationQueueStore: queueStore
+        )
+
+        // Logout with NO active integration session sends ZERO logout HTTP calls
+        try await AppActor.shared.logOut()
+        XCTAssertEqual(client.postLogoutCalls.count, 0)
+
+        // Log in as user_b and establish an active session
+        _ = try await AppActor.shared.logIn(newAppUserId: "user_b")
+        try await AppActor.shared.setIntegrationConsent(.attribution, decision: .granted)
+        let installId = try XCTUnwrap(AppActor.shared.currentIntegrationInstallId())
+
+        // Stage a set_identifier (must be dropped) AND a clear_identifier (must survive for narrowing)
+        let manager = try XCTUnwrap(AppActor.shared.integrationContextManager)
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "user_b", installId: installId, isNarrowing: false, purpose: "attribution",
+            command: .setIdentifier(
+                operationId: "op_drop", scopeKind: "install", scopeId: installId,
+                key: "appsflyer_id", value: "secret_af", clientSeq: 10,
+                expectedConsentVersion: 1, expectedServerVersion: nil,
+                observedAt: "2026-12-23T00:00:00.000Z"
+            )
+        ))
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "user_b", installId: installId, isNarrowing: false, purpose: "attribution",
+            command: .clearIdentifier(
+                operationId: "op_keep_clear", scopeKind: "install", scopeId: installId,
+                key: "appsflyer_id", clientSeq: 11, observedAt: "2026-12-23T00:00:01.000Z"
+            )
+        ))
+
+        // Offline logout still succeeds locally and moves old proof to narrowing slot
+        client.postLogoutHandler = { _, _ in throw AppActorError.networkError(URLError(.notConnectedToInternet)) }
+        try await AppActor.shared.logOut()
+        XCTAssertEqual(client.postLogoutCalls.count, 1)
+        XCTAssertEqual(client.postLogoutCalls[0].request.appUserId, "user_b")
+        XCTAssertEqual(client.postLogoutCalls[0].request.installId, installId)
+
+        let queuedAfterLogout = try await manager.pendingQueueSnapshot()
+        XCTAssertEqual(queuedAfterLogout.map(\.command.operationId), ["op_keep_clear"])
+        XCTAssertTrue(queuedAfterLogout[0].isNarrowing)
+
+        // Flushing narrowing queue sends clear_identifier with old proof and wipes narrowing proof
+        await manager.flushNarrowingQueue()
+        let flushed = try XCTUnwrap(client.postIntegrationContextCalls.last)
+        XCTAssertEqual(flushed.appUserId, "user_b")
+        XCTAssertEqual(flushed.request.commands.map(\.operationId), ["op_keep_clear"])
+        XCTAssertTrue(proofStore.isEmpty)
+
+        // Reset wipes installId, proofs, metadata, and queue
+        await AppActor.shared.reset()
+        XCTAssertNil(AppActor.shared.currentIntegrationInstallId())
+        XCTAssertTrue(proofStore.isEmpty)
+        XCTAssertNil(queueStore.read())
+    }
+
+    // MARK: 7. Non-blocking integrationInstallId on Receipt Paths
+
+    func testReceiptRequestAndSilentSyncAttachCachedInstallIdNonBlockingly() async throws {
+        let client = MockPaymentClient()
+        let storage = InMemoryPaymentStorage()
+        let txFlag = OSAllocatedUnfairLock<AppActorSilentSyncTransaction?>(
+            initialState: AppActorSilentSyncTransaction(
+                transactionId: "tx_1", originalTransactionId: "tx_1",
+                productId: "pro_monthly", bundleId: "com.test.app",
+                environment: "sandbox", storefront: "USA", jwsRepresentation: "jws_tx"
+            )
+        )
+        var fetcher = MockStoreKitSilentSyncFetcher()
+        fetcher.firstVerifiedTransactionHandler = { txFlag.withLock { $0 } }
+        fetcher.appTransactionHandler = {
+            AppActorSilentSyncAppTransaction(
+                bundleId: "com.test.app", environment: "sandbox", jwsRepresentation: "jws_app"
+            )
+        }
+
+        let config = AppActorPaymentConfiguration(apiKey: "pk_test_receipt_inst", appUserId: "user_sync")
+        AppActor.shared.configureForTesting(
+            config: config, client: client, storage: storage,
+            silentSyncFetcher: fetcher,
+            integrationProofStore: InMemoryProofStore(),
+            integrationQueueStore: InMemoryIntegrationQueueBlobStore()
+        )
+        let installId = try XCTUnwrap(AppActor.shared.currentIntegrationInstallId())
+        XCTAssertTrue(installId.hasPrefix("inst_"))
+
+        // Silent sync path 1: transaction receipt
+        _ = try await AppActor.shared.syncPurchases()
+        XCTAssertEqual(client.postReceiptCalls.last?.integrationInstallId, installId)
+        XCTAssertEqual(client.createIntegrationSessionCalls.count, 0)
+
+        // Silent sync path 2: AppTransaction fallback receipt
+        txFlag.withLock { $0 = nil }
+        _ = try await AppActor.shared.syncPurchases()
+        XCTAssertEqual(client.postReceiptCalls.last?.integrationInstallId, installId)
+        XCTAssertEqual(client.createIntegrationSessionCalls.count, 0)
+
+        // Invalid installId degrades silently to nil in DTO
+        let sanitized = AppActorReceiptPostRequest(
+            appUserId: "u", appId: "a", environment: "sandbox", bundleId: "b", storefront: nil,
+            sourceIntent: "purchase", signedTransactionInfo: nil, signedAppTransactionInfo: nil,
+            transactionId: nil, productId: nil, idempotencyKey: nil, originalTransactionId: nil,
+            offeringId: nil, packageId: nil, integrationInstallId: "bad value 😀"
+        )
+        XCTAssertNil(sanitized.integrationInstallId)
+    }
+
+    // MARK: 8. Device Identifier Collector Gating
+
+    func testCollectDeviceIdentifiersRespectsConsentAndATTAuthorization() async throws {
+        let client = MockPaymentClient()
+        let validIDFA = "11111111-2222-4333-8444-555555555555"
+        let validIDFV = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+
+        // Case 1: unconsented -> no-op
+        let unconsented = AppActorIntegrationContextManager(
+            apiKey: "pk_test_dev_1", environmentOverride: .production,
+            storage: InMemoryPaymentStorage(), client: client,
+            proofStore: InMemoryProofStore(), queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfa: validIDFA, idfv: validIDFV)
+        )
+        try await unconsented.collectDeviceIdentifiers(appUserId: "u1", isAnonymous: false, isCurrent: { true })
+        XCTAssertEqual(client.postIntegrationContextCalls.count, 0)
+
+        // Case 2: advertising granted but ATT unauthorized (nil idfa) + attribution granted -> idfv only
+        try await unconsented.setConsent(purpose: .advertising, decision: .granted, appUserId: "u1", isAnonymous: false, isCurrent: { true })
+        try await unconsented.setConsent(purpose: .attribution, decision: .granted, appUserId: "u1", isAnonymous: false, isCurrent: { true })
+        let idfvOnlyManager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_dev_2", environmentOverride: .production,
+            storage: InMemoryPaymentStorage(), client: client,
+            proofStore: InMemoryProofStore(), queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfa: nil, idfv: validIDFV)
+        )
+        try await idfvOnlyManager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u2", isAnonymous: false, isCurrent: { true })
+        try await idfvOnlyManager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u2", isAnonymous: false, isCurrent: { true })
+        let callsBeforeIDFV = client.postIntegrationContextCalls.count
+        try await idfvOnlyManager.collectDeviceIdentifiers(appUserId: "u2", isAnonymous: false, isCurrent: { true })
+        XCTAssertEqual(client.postIntegrationContextCalls.count, callsBeforeIDFV + 1)
+        let cmds = client.postIntegrationContextCalls.last?.request.commands ?? []
+        XCTAssertEqual(cmds.count, 1)
+        guard case let .setIdentifier(_, scopeKind, _, key, value, _, _, _, _) = cmds[0] else {
+            return XCTFail("Expected set_identifier")
+        }
+        XCTAssertEqual(scopeKind, "install")
+        XCTAssertEqual(key, "idfv")
+        XCTAssertEqual(value, validIDFV.lowercased())
+
+        // Case 3: both granted + ATT authorized -> collects both idfa and idfv lowercased
+        let bothManager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_dev_3", environmentOverride: .production,
+            storage: InMemoryPaymentStorage(), client: client,
+            proofStore: InMemoryProofStore(), queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore(),
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfa: validIDFA, idfv: validIDFV)
+        )
+        try await bothManager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u3", isAnonymous: false, isCurrent: { true })
+        try await bothManager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u3", isAnonymous: false, isCurrent: { true })
+        try await bothManager.collectDeviceIdentifiers(appUserId: "u3", isAnonymous: false, isCurrent: { true })
+        let bothKeys = Set((client.postIntegrationContextCalls.last?.request.commands ?? []).compactMap { cmd -> String? in
+            if case let .setIdentifier(_, _, _, key, _, _, _, _, _) = cmd { return key }
+            return nil
+        })
+        XCTAssertEqual(bothKeys, ["idfa", "idfv"])
+    }
+}

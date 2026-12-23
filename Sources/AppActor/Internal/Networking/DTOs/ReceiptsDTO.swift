@@ -27,6 +27,7 @@ struct AppActorReceiptPostRequest: Encodable, Sendable {
     let clientPurchaseAttemptId: String?
     let sdkOriginated: Bool?
     let sdkVersion: String?
+    let integrationInstallId: String?
 
     init(
         appUserId: String,
@@ -49,7 +50,8 @@ struct AppActorReceiptPostRequest: Encodable, Sendable {
         clientDeliverySource: String? = nil,
         clientPurchaseAttemptId: String? = nil,
         sdkOriginated: Bool? = nil,
-        sdkVersion: String? = nil
+        sdkVersion: String? = nil,
+        integrationInstallId: String? = nil
     ) {
         self.appUserId = appUserId
         self.appId = appId
@@ -72,6 +74,7 @@ struct AppActorReceiptPostRequest: Encodable, Sendable {
         self.clientPurchaseAttemptId = clientPurchaseAttemptId
         self.sdkOriginated = sdkOriginated
         self.sdkVersion = sdkVersion
+        self.integrationInstallId = AppActorIntegrationValidation.normalizeOptionalInstallId(integrationInstallId)
     }
 }
 

@@ -25,6 +25,7 @@ struct ConfigureRequest: AppActorPluginRequest {
             resolved.logLevel = AppActorLogLevel(stringLiteral: resolvedLogLevel)
         }
         resolved.platformInfo = resolvedPlatformInfo()
+        resolved.integrationEnvironment = options?.integrationEnvironment
         return resolved
     }
 
@@ -54,5 +55,16 @@ struct ConfigureRequest: AppActorPluginRequest {
     struct OptionsPayload: Codable {
         let logLevel: String?
         let platformInfo: PlatformInfo?
+        let integrationEnvironment: AppActorIntegrationEnvironment?
+
+        init(
+            logLevel: String? = nil,
+            platformInfo: PlatformInfo? = nil,
+            integrationEnvironment: AppActorIntegrationEnvironment? = nil
+        ) {
+            self.logLevel = logLevel
+            self.platformInfo = platformInfo
+            self.integrationEnvironment = integrationEnvironment
+        }
     }
 }

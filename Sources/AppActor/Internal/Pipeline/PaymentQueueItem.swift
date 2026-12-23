@@ -70,6 +70,9 @@ struct AppActorPaymentQueueItem: Codable, Sendable {
     /// Persisted with the queue item so retries keep the original attempt time/id.
     var clientPurchaseContext: AppActorClientPurchaseContext? = nil
 
+    /// Optional non-blocking integration install reference read synchronously from memory.
+    var integrationInstallId: String? = nil
+
     // MARK: - Phase State Machine
 
     /// Current processing phase.
@@ -228,6 +231,7 @@ struct AppActorPaymentQueueItem: Codable, Sendable {
         if isConsumable == nil { isConsumable = incoming.isConsumable }
         if offeringId == nil { offeringId = incoming.offeringId }
         if packageId == nil { packageId = incoming.packageId }
+        if integrationInstallId == nil { integrationInstallId = incoming.integrationInstallId }
         if shouldAdoptClientPurchaseContext(from: incoming.clientPurchaseContext) {
             clientPurchaseContext = incoming.clientPurchaseContext
         }

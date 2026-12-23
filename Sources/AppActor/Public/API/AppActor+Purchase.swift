@@ -213,7 +213,8 @@ extension AppActor {
                         signedAppTransactionInfo: appTransaction?.jwsRepresentation,
                         offeringId: offeringId,
                         packageId: packageId,
-                        clientPurchaseContext: clientPurchaseContext
+                        clientPurchaseContext: clientPurchaseContext,
+                        integrationInstallId: currentIntegrationInstallId()
                     )
 
                     let postResult = await processor.enqueueAndAwait(
