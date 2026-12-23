@@ -15,7 +15,10 @@ extension AppActor {
         remoteConfigManager: AppActorRemoteConfigManager? = nil,
         experimentManager: AppActorExperimentManager? = nil,
         paymentQueueStore: AppActorPaymentQueueStoreProtocol? = nil,
-        silentSyncFetcher: (any AppActorStoreKitSilentSyncFetcherProtocol)? = nil
+        silentSyncFetcher: (any AppActorStoreKitSilentSyncFetcherProtocol)? = nil,
+        integrationProofStore: (any AppActorIntegrationProofStore)? = nil,
+        integrationQueueStore: (any AppActorIntegrationQueueBlobStore)? = nil,
+        deviceIdentifierProvider: (any AppActorDeviceIdentifierProvider)? = nil
     ) {
         paymentLifecycle = .configured
         let storage = AppActorProjectStorage.open(base: storage, apiKey: config.apiKey)
@@ -48,21 +51,38 @@ extension AppActor {
         let queueStore = paymentQueueStore ?? AppActorAtomicJSONQueueStore()
         let processor = makePaymentProcessor(store: queueStore, client: client)
         let storeKitFetcher = silentSyncFetcher ?? AppActorStoreKitSilentSyncFetcher()
+        // Tests skip bootstrap, so eagerly establish the local identity now.
+        let previousAppUserId = storage.currentAppUserId
+        let resolvedAppUserId = storage.resolveAppUserIdWithOrigin(explicit: config.appUserId)
+        let freshlyMintedAnonymousId: String? = resolvedAppUserId.didMintAnonymous
+            ? resolvedAppUserId.appUserId
+            : nil
+        let seededInstallId = AppActorIntegrationContextManager.seedCachedInstallId(in: storage)
+        AppActorPaymentContext._integrationInstallId = seededInstallId
+        self.integrationContextManager = AppActorIntegrationContextManager(
+            apiKey: config.apiKey,
+            environmentOverride: config.options.integrationEnvironment,
+            storage: storage,
+            client: client,
+            proofStore: integrationProofStore,
+            queueBlobStore: integrationQueueStore ?? InMemoryIntegrationQueueBlobStore(),
+            silentSyncFetcher: storeKitFetcher,
+            deviceIdentifierProvider: deviceIdentifierProvider ?? SystemDeviceIdentifierProvider(),
+            freshlyMintedAnonymousAppUserId: freshlyMintedAnonymousId
+        )
         self.paymentQueueStore = queueStore
         self.paymentProcessor = processor
         self.transactionWatcher = AppActorTransactionWatcher(
             processor: processor,
             storage: storage,
-            silentSyncFetcher: storeKitFetcher
+            silentSyncFetcher: storeKitFetcher,
+            integrationInstallIdProvider: { AppActorPaymentContext._integrationInstallId }
         )
         self.storeKitSilentSyncFetcher = storeKitFetcher
         self.subscriptionStatusSyncCoordinator = AppActorSubscriptionStatusSyncCoordinator(storage: storage)
 
         self.asaManager = nil
 
-        // Tests skip bootstrap, so eagerly establish the local identity now.
-        let previousAppUserId = storage.currentAppUserId
-        storage.resolveAppUserId(explicit: config.appUserId)
         self.customerAttributesManager.updateDependencies(
             storage: storage, client: client, previousAppUserId: previousAppUserId
         )

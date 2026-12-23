@@ -61,6 +61,9 @@ extension AppActor {
                 await paymentProcessor?.kick()
                 return accepted ? outcome.info : (customerInfo.appUserId == appUserId ? customerInfo : outcome.info)
             }
+            if !outcome.fromOfflineCacheFallback, outcome.info.verification == .verified {
+                integrationContextManager?.clearFreshlyMintedAnonymousAppUserId(matching: appUserId)
+            }
             if paymentContext.customerMutationGeneration != startMutationGen &&
                 customerInfo.appUserId == appUserId {
                 // A mutation occurred while this GET was in flight; never overwrite or return

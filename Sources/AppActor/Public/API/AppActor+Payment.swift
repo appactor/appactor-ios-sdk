@@ -227,21 +227,38 @@ extension AppActor {
         let queueStore = AppActorAtomicJSONQueueStore(directory: directory)
         let processor = makePaymentProcessor(store: queueStore, client: client)
         let silentSyncFetcher = AppActorStoreKitSilentSyncFetcher()
+        // Establish the canonical local identity synchronously so configure()
+        // returns with appUserId/isAnonymous immediately usable.
+        let previousAppUserId = storage.currentAppUserId
+        let resolvedAppUserId = storage.resolveAppUserIdWithOrigin(explicit: config.appUserId)
+        let freshlyMintedAnonymousId: String? = resolvedAppUserId.didMintAnonymous
+            ? resolvedAppUserId.appUserId
+            : nil
+        let integrationQueueDir = directory ?? AppActorAtomicJSONQueueStore.defaultDirectory
+        let seededInstallId = AppActorIntegrationContextManager.seedCachedInstallId(in: storage)
+        AppActorPaymentContext._integrationInstallId = seededInstallId
+        let integrationManager = AppActorIntegrationContextManager(
+            apiKey: config.apiKey,
+            environmentOverride: config.options.integrationEnvironment,
+            storage: storage,
+            client: client,
+            queueBlobStore: FileIntegrationQueueBlobStore(directory: integrationQueueDir),
+            silentSyncFetcher: silentSyncFetcher,
+            freshlyMintedAnonymousAppUserId: freshlyMintedAnonymousId
+        )
+        self.integrationContextManager = integrationManager
         self.paymentQueueStore = queueStore
         self.paymentProcessor = processor
         self.transactionWatcher = AppActorTransactionWatcher(
             processor: processor,
             storage: storage,
             silentSyncFetcher: silentSyncFetcher,
-            projectRoot: projectRoot
+            projectRoot: projectRoot,
+            integrationInstallIdProvider: { AppActorPaymentContext._integrationInstallId }
         )
         self.storeKitSilentSyncFetcher = silentSyncFetcher
         self.subscriptionStatusSyncCoordinator = AppActorSubscriptionStatusSyncCoordinator(storage: storage)
 
-        // Establish the canonical local identity synchronously so configure()
-        // returns with appUserId/isAnonymous immediately usable.
-        let previousAppUserId = storage.currentAppUserId
-        storage.resolveAppUserId(explicit: config.appUserId)
         self.customerAttributesManager.updateDependencies(
             storage: storage, client: client, previousAppUserId: previousAppUserId
         )
@@ -726,6 +743,13 @@ extension AppActor {
         // Overwrite local identity
         transition.advance()
         storage.setAppUserId(loginResult.appUserId)
+        if isCurrentIdAnonymous || currentId != loginResult.appUserId {
+            await integrationContextManager?.handleIdentityChanged(
+                previousUserId: currentId,
+                newUserId: loginResult.appUserId
+            )
+            try transition.check()
+        }
         // The server folds an anonymous user into the one logged in to and keeps its ID as an
         // alias (see foldedAnonymousAppUser, moveQueuedMutations).
         if isCurrentIdAnonymous && currentId != loginResult.appUserId {
@@ -821,6 +845,8 @@ extension AppActor {
         await expManager?.clearCache(appUserId: currentId, clearStickyToken: true)
         try transition.check()
         if !currentId.isEmpty {
+            await integrationContextManager?.handleLogout(appUserId: currentId)
+            try transition.check()
             storage.setAutomaticProfileContextFingerprint(nil, appUserId: currentId)
             AppActorSubscriptionStatusSyncCoordinator.clearFingerprints(storage: storage, appUserId: currentId)
         }
@@ -835,7 +861,9 @@ extension AppActor {
         storage.clearAppAccountToken()
 
         transition.advance()
-        storage.generateAnonymousAppUserId()
+        let newAnonymousAppUserId = storage.generateAnonymousAppUserId()
+        await integrationContextManager?.setFreshlyMintedAnonymousAppUserId(newAnonymousAppUserId)
+        try transition.check()
 
         storage.ensureAppAccountToken()
         storage.clearLegacyIdentityState()
@@ -959,8 +987,14 @@ extension AppActor {
             storage.remove(forKey: AppActorPaymentStorageKey.pendingPurchaseContexts)
             storage.remove(forKey: AppActorPaymentStorageKey.foldedAnonymousAppUser)
             storage.remove(forKey: AppActorPaymentStorageKey.reportedExperimentExposures)
+            storage.remove(forKey: AppActorPaymentStorageKey.integrationInstallId)
+            storage.remove(forKey: AppActorPaymentStorageKey.integrationMetadata)
             storage.clearLegacyIdentityState()
         }
+
+        await integrationContextManager?.reset()
+        integrationContextManager = nil
+        AppActorPaymentContext._integrationInstallId = nil
 
         await experimentManager?.clearCache(appUserId: nil, clearStickyToken: true)
         await paymentETagManager?.clearAll()

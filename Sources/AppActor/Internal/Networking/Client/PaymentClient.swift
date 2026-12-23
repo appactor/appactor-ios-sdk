@@ -29,6 +29,12 @@ protocol AppActorPaymentClientProtocol: Sendable {
 
     // ASA (Apple Search Ads)
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO
+
+    // Integration Context v1
+    func createIntegrationSession(appUserId: String, request: IntegrationSessionCreateRequest) async throws -> IntegrationSessionResponseDTO
+    func getIntegrationContext(appUserId: String, installId: String, installProof: String) async throws -> IntegrationContextStateResponseDTO
+    func postIntegrationContext(appUserId: String, request: IntegrationContextWriteRequest, installProof: String) async throws -> IntegrationContextWriteResponseDTO
+    func postLogout(_ request: IntegrationLogoutRequest, installProof: String) async throws -> AppActorMutationResult
 }
 
 extension AppActorPaymentClientProtocol {
@@ -64,6 +70,36 @@ extension AppActorPaymentClientProtocol {
     ) async throws -> AppActorExperimentExposureFetchResult {
         let accepted = try await postExperimentExposure(appUserId: appUserId, request: request)
         return AppActorExperimentExposureFetchResult(accepted: accepted, stickyToken: nil)
+    }
+
+    func createIntegrationSession(
+        appUserId: String,
+        request: IntegrationSessionCreateRequest
+    ) async throws -> IntegrationSessionResponseDTO {
+        throw AppActorError.notAvailable("Integration context endpoint is not implemented by this client.")
+    }
+
+    func getIntegrationContext(
+        appUserId: String,
+        installId: String,
+        installProof: String
+    ) async throws -> IntegrationContextStateResponseDTO {
+        throw AppActorError.notAvailable("Integration context endpoint is not implemented by this client.")
+    }
+
+    func postIntegrationContext(
+        appUserId: String,
+        request: IntegrationContextWriteRequest,
+        installProof: String
+    ) async throws -> IntegrationContextWriteResponseDTO {
+        throw AppActorError.notAvailable("Integration context endpoint is not implemented by this client.")
+    }
+
+    func postLogout(
+        _ request: IntegrationLogoutRequest,
+        installProof: String
+    ) async throws -> AppActorMutationResult {
+        throw AppActorError.notAvailable("Logout endpoint is not implemented by this client.")
     }
 }
 
@@ -106,6 +142,7 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
     private static let signatureApiKeyHeader = "X-AppActor-Signature-Api-Key"
     private static let remoteConfigRequiresUserContextHeader = "X-AppActor-Remote-Config-Requires-User-Context"
     private static let experimentStickyHeader = AppActorExperimentStickyToken.headerName
+    private static let installProofHeader = "x-appactor-install-proof"
 
     private static func stickyAction(from response: HTTPURLResponse) -> AppActorExperimentStickyAction? {
         response.value(forHTTPHeaderField: "X-AppActor-Experiment-Sticky-Action")
@@ -715,6 +752,152 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
         )
     }
 
+    // MARK: - Integration Context v1
+
+    func createIntegrationSession(
+        appUserId: String,
+        request: IntegrationSessionCreateRequest
+    ) async throws -> IntegrationSessionResponseDTO {
+        let path = "/v1/payment/users/\(encodedPathSegment(appUserId))/integration-context/sessions"
+        var urlRequest = URLRequest(url: try url(encodedPath: path))
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try encoder.encode(request)
+        urlRequest.timeoutInterval = 30
+        let nonce = applyAuth(to: &urlRequest, path: path)
+
+        let envelope: AppActorPaymentResponse<IntegrationSessionResponseDTO> = try await performIntegrationRequest(
+            urlRequest,
+            path: path,
+            sentNonce: nonce
+        )
+        return envelope.data
+    }
+
+    func getIntegrationContext(
+        appUserId: String,
+        installId: String,
+        installProof: String
+    ) async throws -> IntegrationContextStateResponseDTO {
+        let path = "/v1/payment/users/\(encodedPathSegment(appUserId))/integration-context"
+        guard var components = URLComponents(url: try url(encodedPath: path), resolvingAgainstBaseURL: false) else {
+            throw AppActorError.networkError(URLError(.badURL))
+        }
+        setQuery([URLQueryItem(name: "installId", value: installId)], on: &components)
+        guard let targetURL = components.url else {
+            throw AppActorError.networkError(URLError(.badURL))
+        }
+        var urlRequest = URLRequest(url: targetURL)
+        urlRequest.httpMethod = "GET"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue(installProof, forHTTPHeaderField: Self.installProofHeader)
+        urlRequest.timeoutInterval = 30
+        let nonce = applyAuth(to: &urlRequest, path: path)
+
+        let envelope: AppActorPaymentResponse<IntegrationContextStateResponseDTO> = try await performIntegrationRequest(
+            urlRequest,
+            path: path,
+            sentNonce: nonce
+        )
+        return envelope.data
+    }
+
+    func postIntegrationContext(
+        appUserId: String,
+        request: IntegrationContextWriteRequest,
+        installProof: String
+    ) async throws -> IntegrationContextWriteResponseDTO {
+        let path = "/v1/payment/users/\(encodedPathSegment(appUserId))/integration-context"
+        var urlRequest = URLRequest(url: try url(encodedPath: path))
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue(installProof, forHTTPHeaderField: Self.installProofHeader)
+        urlRequest.httpBody = try encoder.encode(request)
+        urlRequest.timeoutInterval = 30
+        let nonce = applyAuth(to: &urlRequest, path: path)
+
+        let envelope: AppActorPaymentResponse<IntegrationContextWriteResponseDTO> = try await performIntegrationRequest(
+            urlRequest,
+            path: path,
+            sentNonce: nonce
+        )
+        return envelope.data
+    }
+
+    func postLogout(
+        _ request: IntegrationLogoutRequest,
+        installProof: String
+    ) async throws -> AppActorMutationResult {
+        let path = "/v1/payment/logout"
+        var urlRequest = URLRequest(url: try url(encodedPath: path))
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue(installProof, forHTTPHeaderField: Self.installProofHeader)
+        urlRequest.httpBody = try encoder.encode(request)
+        urlRequest.timeoutInterval = 30
+        let nonce = applyAuth(to: &urlRequest, path: path)
+
+        do {
+            let (data, http, signatureVerified) = try await performRawRequest(urlRequest, path: path, sentNonce: nonce)
+            let requestId = extractRequestId(from: data)
+            guard (200..<300).contains(http.statusCode) else {
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
+            }
+            return AppActorMutationResult(requestId: requestId)
+        } catch let error as AppActorError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw AppActorError.networkError(error)
+        }
+    }
+
+    private func performIntegrationRequest<Response: Decodable>(
+        _ urlRequest: URLRequest,
+        path: String,
+        sentNonce: String?
+    ) async throws -> Response {
+        do {
+            let (data, http, signatureVerified) = try await performRawRequest(urlRequest, path: path, sentNonce: sentNonce)
+            let requestId = extractRequestId(from: data)
+            guard (200..<300).contains(http.statusCode) else {
+                throw makeServerError(
+                    statusCode: http.statusCode,
+                    data: data,
+                    http: http,
+                    requestId: requestId,
+                    signatureVerified: signatureVerified
+                )
+            }
+            do {
+                return try decoder.decode(Response.self, from: data)
+            } catch {
+                Log.network.error("Decode failed for \(Self.loggedPath(path)): \(error)")
+                throw AppActorError.decodingError(error, requestId: requestId)
+            }
+        } catch let error as AppActorError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw AppActorError.networkError(error)
+        }
+    }
+
     // MARK: - ASA Endpoints
 
     func postASAAttribution(
@@ -1064,8 +1247,17 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
             }
         }
 
-        responseLogger?(path, http.statusCode, data)
+        if !Self.shouldRedactResponseLogger(path: path) {
+            responseLogger?(path, http.statusCode, data)
+        }
         return (data, http, signatureVerified)
+    }
+
+    /// Never forward raw `/integration-context/sessions` bodies to `responseLogger`
+    /// so the one-time `installProof` secret is never logged or persisted in diagnostics.
+    static func shouldRedactResponseLogger(path: String) -> Bool {
+        let normalizedPath = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+        return normalizedPath.hasSuffix("/integration-context/sessions")
     }
 
     // MARK: - Retry Helper

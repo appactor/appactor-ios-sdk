@@ -762,7 +762,8 @@ public final class AppActor: ObservableObject {
             clientDeliverySource: context.clientDeliverySource.rawValue,
             clientPurchaseAttemptId: context.clientPurchaseAttemptId,
             sdkOriginated: context.sdkOriginated,
-            sdkVersion: context.sdkVersion
+            sdkVersion: context.sdkVersion,
+            integrationInstallId: currentIntegrationInstallId()
         )
     }
 
@@ -792,7 +793,8 @@ public final class AppActor: ObservableObject {
             clientDeliverySource: context.clientDeliverySource.rawValue,
             clientPurchaseAttemptId: context.clientPurchaseAttemptId,
             sdkOriginated: context.sdkOriginated,
-            sdkVersion: context.sdkVersion
+            sdkVersion: context.sdkVersion,
+            integrationInstallId: currentIntegrationInstallId()
         )
     }
 
@@ -1040,6 +1042,7 @@ final class AppActorPaymentContext {
     var experimentManager: AppActorExperimentManager?
     var remoteConfigManager: AppActorRemoteConfigManager?
     var customerAttributesManager = AppActorCustomerAttributesManager()
+    var integrationContextManager: AppActorIntegrationContextManager?
     var asaManager: AppActorASAManager?
     var storeKitSilentSyncFetcher: (any AppActorStoreKitSilentSyncFetcherProtocol)?
     var subscriptionStatusSyncCoordinator: AppActorSubscriptionStatusSyncCoordinator?
@@ -1074,6 +1077,7 @@ final class AppActorPaymentContext {
     nonisolated private static let _lifecycleBox = AppActorLockedBox<AppActorPaymentLifecycle>(.idle)
     nonisolated private static let _storageBox = AppActorLockedBox<(any AppActorPaymentStorage)?>(nil)
     nonisolated private static let _bootstrapCompleteBox = AppActorLockedBox<Bool>(false)
+    nonisolated private static let _integrationInstallIdBox = AppActorLockedBox<String?>(nil)
 
     nonisolated static let defaultAppStoreSync: @Sendable () async throws -> Void = {
         try await AppStore.sync()
@@ -1092,6 +1096,11 @@ final class AppActorPaymentContext {
     nonisolated static var _isBootstrapComplete: Bool {
         get { _bootstrapCompleteBox.get() }
         set { _bootstrapCompleteBox.set(newValue) }
+    }
+
+    nonisolated static var _integrationInstallId: String? {
+        get { _integrationInstallIdBox.get() }
+        set { _integrationInstallIdBox.set(newValue) }
     }
 
     nonisolated private static let _offeringsBox = AppActorLockedBox<AppActorOfferings?>(nil)

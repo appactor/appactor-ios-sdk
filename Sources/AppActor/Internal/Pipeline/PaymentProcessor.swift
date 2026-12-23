@@ -1140,7 +1140,8 @@ actor AppActorPaymentProcessor {
         signedAppTransactionInfo: String? = nil,
         offeringId: String? = nil,
         packageId: String? = nil,
-        clientPurchaseContext: AppActorClientPurchaseContext? = nil
+        clientPurchaseContext: AppActorClientPurchaseContext? = nil,
+        integrationInstallId: String? = nil
     ) -> AppActorPaymentQueueItem {
         let bundleId = Bundle.main.bundleIdentifier ?? "unknown"
         let resolvedJWSPayload = jwsPayload ?? AppActorASATransactionSupport.decodeJWSPayload(jws)
@@ -1173,6 +1174,7 @@ actor AppActorPaymentProcessor {
             offeringId: offeringId,
             packageId: packageId,
             clientPurchaseContext: clientPurchaseContext ?? AppActorClientPurchaseContext.forQueueSource(source, observedAt: now),
+            integrationInstallId: AppActorIntegrationValidation.normalizeOptionalInstallId(integrationInstallId),
             phase: .needsPost,
             attemptCount: 0,
             nextRetryAt: now,
@@ -1214,7 +1216,8 @@ actor AppActorPaymentProcessor {
             clientDeliverySource: context?.clientDeliverySource.rawValue,
             clientPurchaseAttemptId: context?.clientPurchaseAttemptId,
             sdkOriginated: context?.sdkOriginated,
-            sdkVersion: context?.sdkVersion
+            sdkVersion: context?.sdkVersion,
+            integrationInstallId: item.integrationInstallId
         )
     }
 

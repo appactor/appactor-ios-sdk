@@ -47,6 +47,7 @@ actor AppActorTransactionWatcher {
         return AppActorAtomicJSONQueueStore.otherProjectKeys(root: root, current: project.projectDirectory(root: root))
     }()
     private let silentSyncFetcher: any AppActorStoreKitSilentSyncFetcherProtocol
+    private let integrationInstallIdProvider: (@Sendable () -> String?)?
     private var listenerTask: Task<Void, Never>?
     static let foregroundSweepCooldown: TimeInterval = 60
     private var isSweeping = false
@@ -86,12 +87,14 @@ actor AppActorTransactionWatcher {
         processor: AppActorPaymentProcessor,
         storage: AppActorPaymentStorage,
         silentSyncFetcher: any AppActorStoreKitSilentSyncFetcherProtocol,
-        projectRoot: URL? = nil
+        projectRoot: URL? = nil,
+        integrationInstallIdProvider: (@Sendable () -> String?)? = nil
     ) {
         self.projectRoot = projectRoot
         self.processor = processor
         self.storage = storage
         self.silentSyncFetcher = silentSyncFetcher
+        self.integrationInstallIdProvider = integrationInstallIdProvider
         self.pendingPurchaseContexts = AppActorPendingPurchaseContextBuffer(storage: storage)
     }
 
@@ -539,7 +542,8 @@ actor AppActorTransactionWatcher {
             jwsPayload: jwsPayload,
             environment: environment,
             signedAppTransactionInfo: appTransaction?.jwsRepresentation,
-            clientPurchaseContext: clientPurchaseContext
+            clientPurchaseContext: clientPurchaseContext,
+            integrationInstallId: integrationInstallIdProvider?()
         )
         let enqueueStart = CFAbsoluteTimeGetCurrent()
         await processor.enqueue(item: item, transaction: transaction)

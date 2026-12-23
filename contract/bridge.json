@@ -17,6 +17,38 @@
       "payload": {
         "phone_number": null
       }
+    },
+    {
+      "method": "set_integration_consent",
+      "payload": {
+        "purpose": "attribution",
+        "decision": "granted"
+      }
+    },
+    {
+      "method": "set_integration_identifier",
+      "payload": {
+        "identifier": "appsflyer_id",
+        "value": "af123"
+      }
+    },
+    {
+      "method": "set_integration_identifiers",
+      "payload": {
+        "identifiers": {
+          "appsflyer_id": "af123"
+        }
+      }
+    },
+    {
+      "method": "clear_integration_identifier",
+      "payload": {
+        "identifier": "appsflyer_id"
+      }
+    },
+    {
+      "method": "collect_device_identifiers",
+      "payload": {}
     }
   ],
   "errors": [
@@ -24,6 +56,22 @@
       "method": "unknown_fixture_method",
       "payload": {},
       "code": 1003
+    },
+    {
+      "method": "set_integration_identifier",
+      "payload": {
+        "identifier": "gps_adid",
+        "value": "123e4567-e89b-12d3-a456-426614174000"
+      },
+      "code": 1002
+    },
+    {
+      "method": "set_integration_identifier",
+      "payload": {
+        "identifier": "meta_external_id",
+        "value": "srv_123"
+      },
+      "code": 1002
     }
   ]
 }

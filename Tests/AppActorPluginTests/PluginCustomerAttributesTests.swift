@@ -35,6 +35,23 @@ private final class PluginAttributesTestStorage: AppActorPaymentStorage, @unchec
     }
 }
 
+private final class PluginInMemoryProofStore: AppActorIntegrationProofStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var proofs: [String: String] = [:]
+
+    func readProof(account: String) throws -> String? {
+        lock.withLock { proofs[account] }
+    }
+
+    func writeProof(_ proof: String, account: String) throws {
+        lock.withLock { proofs[account] = proof }
+    }
+
+    func deleteProof(account: String) {
+        lock.withLock { _ = proofs.removeValue(forKey: account) }
+    }
+}
+
 private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @unchecked Sendable {
     private let queue = DispatchQueue(label: "plugin.attributes.client")
 
@@ -43,6 +60,13 @@ private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @
 
     private var _deleteAttributeCalls: [(String, String)] = []
     var deleteAttributeCalls: [(String, String)] { queue.sync { _deleteAttributeCalls } }
+
+    private var _integrationCommands: [IntegrationContextCommandDTO] = []
+    var integrationCommands: [IntegrationContextCommandDTO] { queue.sync { _integrationCommands } }
+
+    private var _consentState: [String: IntegrationConsentSnapshotDTO] = [:]
+    private var _logoutCalls = 0
+    var logoutCalls: Int { queue.sync { _logoutCalls } }
 
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult {
         AppActorLoginResult(appUserId: request.newAppUserId, customerInfo: AppActorCustomerInfo(appUserId: request.newAppUserId), customerETag: nil, requestId: nil, signatureVerified: false)
@@ -93,6 +117,104 @@ private final class PluginAttributesTestClient: AppActorPaymentClientProtocol, @
     func postASAAttribution(_ request: AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO {
         fatalError("unused")
     }
+
+    func createIntegrationSession(appUserId: String, request: IntegrationSessionCreateRequest) async throws -> IntegrationSessionResponseDTO {
+        IntegrationSessionResponseDTO(
+            sessionId: "00000000-0000-4000-8000-000000000001",
+            installId: request.installId,
+            environment: request.environment,
+            status: "active",
+            installProof: "proof_plugin_test_secret_1234567890",
+            createdAt: "2026-12-23T00:00:00.000Z"
+        )
+    }
+
+    func getIntegrationContext(appUserId: String, installId: String, installProof: String) async throws -> IntegrationContextStateResponseDTO {
+        let consents = queue.sync { _consentState }
+        return IntegrationContextStateResponseDTO(
+            schemaVersion: 1,
+            installId: installId,
+            consents: consents,
+            identifiers: []
+        )
+    }
+
+    func postIntegrationContext(appUserId: String, request: IntegrationContextWriteRequest, installProof: String) async throws -> IntegrationContextWriteResponseDTO {
+        let results: [IntegrationContextItemResultDTO] = queue.sync {
+            _integrationCommands.append(contentsOf: request.commands)
+            return request.commands.map { cmd in
+                switch cmd {
+                case let .setConsent(opId, purpose, decision, policyVersion, expectedVersion):
+                    let nextVersion = expectedVersion + 1
+                    let snapshot = IntegrationConsentSnapshotDTO(
+                        purpose: purpose,
+                        decision: decision,
+                        policyVersion: policyVersion,
+                        version: nextVersion
+                    )
+                    _consentState[purpose] = snapshot
+                    return IntegrationContextItemResultDTO(
+                        operationId: opId,
+                        kind: "set_consent",
+                        scopeKind: "user",
+                        scopeId: appUserId,
+                        key: nil,
+                        purpose: purpose,
+                        clientSeq: nil,
+                        version: nextVersion,
+                        currentServerVersion: nil,
+                        currentConsentVersion: nil,
+                        status: "applied",
+                        reason: nil,
+                        currentConsent: snapshot
+                    )
+                case let .setIdentifier(opId, scopeKind, scopeId, key, _, clientSeq, _, expectedServerVersion, _):
+                    return IntegrationContextItemResultDTO(
+                        operationId: opId,
+                        kind: "set_identifier",
+                        scopeKind: scopeKind,
+                        scopeId: scopeId ?? appUserId,
+                        key: key,
+                        purpose: nil,
+                        clientSeq: clientSeq,
+                        version: (expectedServerVersion ?? 0) + 1,
+                        currentServerVersion: nil,
+                        currentConsentVersion: nil,
+                        status: "applied",
+                        reason: nil,
+                        currentConsent: nil
+                    )
+                case let .clearIdentifier(opId, scopeKind, scopeId, key, clientSeq, _):
+                    return IntegrationContextItemResultDTO(
+                        operationId: opId,
+                        kind: "clear_identifier",
+                        scopeKind: scopeKind,
+                        scopeId: scopeId ?? appUserId,
+                        key: key,
+                        purpose: nil,
+                        clientSeq: clientSeq,
+                        version: 2,
+                        currentServerVersion: nil,
+                        currentConsentVersion: nil,
+                        status: "applied",
+                        reason: nil,
+                        currentConsent: nil
+                    )
+                }
+            }
+        }
+        return IntegrationContextWriteResponseDTO(
+            schemaVersion: 1,
+            installId: request.installId,
+            sessionMode: "active",
+            results: results
+        )
+    }
+
+    func postLogout(_ request: IntegrationLogoutRequest, installProof: String) async throws -> AppActorMutationResult {
+        queue.sync { _logoutCalls += 1 }
+        return AppActorMutationResult(requestId: "req_logout")
+    }
 }
 
 @MainActor
@@ -108,7 +230,13 @@ final class PluginCustomerAttributesTests: XCTestCase {
             apiKey: "pk_test_plugin_attrs",
             baseURL: URL(string: "https://api.test.appactor.com")!
         )
-        AppActor.shared.configureForTesting(config: config, client: client, storage: storage)
+        AppActor.shared.configureForTesting(
+            config: config,
+            client: client,
+            storage: storage,
+            integrationProofStore: PluginInMemoryProofStore(),
+            integrationQueueStore: InMemoryIntegrationQueueBlobStore()
+        )
     }
 
     override func tearDown() async throws {
@@ -217,8 +345,6 @@ final class PluginCustomerAttributesTests: XCTestCase {
             "set_ad_consent",
             "collect_iab_tcf_consent",
             "collect_attribution_from_url",
-            "collect_device_identifiers",
-            "set_integration_identifier",
             "update_attribution",
             "set_media_source",
             "set_campaign",

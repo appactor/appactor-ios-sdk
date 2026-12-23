@@ -28,6 +28,12 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
     // ASA handlers
     var attributionHandler: ((AppActorASAAttributionRequest) async throws -> AppActorASAAttributionResponseDTO)?
 
+    // Integration Context handlers
+    var createIntegrationSessionHandler: ((String, IntegrationSessionCreateRequest) async throws -> IntegrationSessionResponseDTO)?
+    var getIntegrationContextHandler: ((String, String, String) async throws -> IntegrationContextStateResponseDTO)?
+    var postIntegrationContextHandler: ((String, IntegrationContextWriteRequest, String) async throws -> IntegrationContextWriteResponseDTO)?
+    var postLogoutHandler: ((IntegrationLogoutRequest, String) async throws -> AppActorMutationResult)?
+
     // MARK: - Call Tracking (thread-safe)
 
     private let queue = DispatchQueue(label: "mock.client.lock")
@@ -67,6 +73,26 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
 
     private var _attributionCalls: [AppActorASAAttributionRequest] = []
     var attributionCalls: [AppActorASAAttributionRequest] { queue.sync { _attributionCalls } }
+
+    private var _createIntegrationSessionCalls: [(appUserId: String, request: IntegrationSessionCreateRequest)] = []
+    var createIntegrationSessionCalls: [(appUserId: String, request: IntegrationSessionCreateRequest)] {
+        queue.sync { _createIntegrationSessionCalls }
+    }
+
+    private var _getIntegrationContextCalls: [(appUserId: String, installId: String, installProof: String)] = []
+    var getIntegrationContextCalls: [(appUserId: String, installId: String, installProof: String)] {
+        queue.sync { _getIntegrationContextCalls }
+    }
+
+    private var _postIntegrationContextCalls: [(appUserId: String, request: IntegrationContextWriteRequest, installProof: String)] = []
+    var postIntegrationContextCalls: [(appUserId: String, request: IntegrationContextWriteRequest, installProof: String)] {
+        queue.sync { _postIntegrationContextCalls }
+    }
+
+    private var _postLogoutCalls: [(request: IntegrationLogoutRequest, installProof: String)] = []
+    var postLogoutCalls: [(request: IntegrationLogoutRequest, installProof: String)] {
+        queue.sync { _postLogoutCalls }
+    }
 
 
     // MARK: - Protocol Implementation
@@ -271,5 +297,104 @@ final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendabl
                 supplyPlacement: nil
             )
         )
+    }
+
+    func createIntegrationSession(
+        appUserId: String,
+        request: IntegrationSessionCreateRequest
+    ) async throws -> IntegrationSessionResponseDTO {
+        queue.sync { _createIntegrationSessionCalls.append((appUserId: appUserId, request: request)) }
+        if let handler = createIntegrationSessionHandler {
+            return try await handler(appUserId, request)
+        }
+        return IntegrationSessionResponseDTO(
+            sessionId: "00000000-0000-4000-8000-000000000099",
+            installId: request.installId,
+            environment: request.environment,
+            status: "active",
+            installProof: "mock_install_proof_secret_1234567890",
+            createdAt: "2026-12-23T00:00:00.000Z"
+        )
+    }
+
+    func getIntegrationContext(
+        appUserId: String,
+        installId: String,
+        installProof: String
+    ) async throws -> IntegrationContextStateResponseDTO {
+        queue.sync {
+            _getIntegrationContextCalls.append((appUserId: appUserId, installId: installId, installProof: installProof))
+        }
+        if let handler = getIntegrationContextHandler {
+            return try await handler(appUserId, installId, installProof)
+        }
+        return IntegrationContextStateResponseDTO(
+            schemaVersion: 1,
+            installId: installId,
+            consents: [:],
+            identifiers: []
+        )
+    }
+
+    func postIntegrationContext(
+        appUserId: String,
+        request: IntegrationContextWriteRequest,
+        installProof: String
+    ) async throws -> IntegrationContextWriteResponseDTO {
+        queue.sync {
+            _postIntegrationContextCalls.append((appUserId: appUserId, request: request, installProof: installProof))
+        }
+        if let handler = postIntegrationContextHandler {
+            return try await handler(appUserId, request, installProof)
+        }
+        let results = request.commands.map { cmd in
+            switch cmd {
+            case let .setConsent(opId, purpose, decision, policyVersion, expectedVersion):
+                let next = expectedVersion + 1
+                let snap = IntegrationConsentSnapshotDTO(
+                    purpose: purpose,
+                    decision: decision,
+                    policyVersion: policyVersion,
+                    version: next
+                )
+                return IntegrationContextItemResultDTO(
+                    operationId: opId, kind: "set_consent", scopeKind: "user", scopeId: appUserId,
+                    key: nil, purpose: purpose, clientSeq: nil, version: next,
+                    currentServerVersion: nil, currentConsentVersion: nil,
+                    status: "applied", reason: nil, currentConsent: snap
+                )
+            case let .setIdentifier(opId, scopeKind, scopeId, key, _, clientSeq, _, expectedServerVersion, _):
+                return IntegrationContextItemResultDTO(
+                    operationId: opId, kind: "set_identifier", scopeKind: scopeKind, scopeId: scopeId ?? appUserId,
+                    key: key, purpose: nil, clientSeq: clientSeq, version: (expectedServerVersion ?? 0) + 1,
+                    currentServerVersion: nil, currentConsentVersion: nil,
+                    status: "applied", reason: nil, currentConsent: nil
+                )
+            case let .clearIdentifier(opId, scopeKind, scopeId, key, clientSeq, _):
+                return IntegrationContextItemResultDTO(
+                    operationId: opId, kind: "clear_identifier", scopeKind: scopeKind, scopeId: scopeId ?? appUserId,
+                    key: key, purpose: nil, clientSeq: clientSeq, version: 1,
+                    currentServerVersion: nil, currentConsentVersion: nil,
+                    status: "applied", reason: nil, currentConsent: nil
+                )
+            }
+        }
+        return IntegrationContextWriteResponseDTO(
+            schemaVersion: 1,
+            installId: request.installId,
+            sessionMode: "active",
+            results: results
+        )
+    }
+
+    func postLogout(
+        _ request: IntegrationLogoutRequest,
+        installProof: String
+    ) async throws -> AppActorMutationResult {
+        queue.sync { _postLogoutCalls.append((request: request, installProof: installProof)) }
+        if let handler = postLogoutHandler {
+            return try await handler(request, installProof)
+        }
+        return AppActorMutationResult(requestId: "req_mock_logout")
     }
 }
