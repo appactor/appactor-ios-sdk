@@ -16,6 +16,21 @@ struct IntegrationNarrowingSessionMeta: Codable, Sendable, Equatable {
     let installId: String
     let sessionId: String
     let environment: AppActorIntegrationEnvironment
+    let usesActiveProofSlot: Bool?
+
+    init(
+        userId: String,
+        installId: String,
+        sessionId: String,
+        environment: AppActorIntegrationEnvironment,
+        usesActiveProofSlot: Bool? = nil
+    ) {
+        self.userId = userId
+        self.installId = installId
+        self.sessionId = sessionId
+        self.environment = environment
+        self.usesActiveProofSlot = usesActiveProofSlot
+    }
 }
 
 struct IntegrationStoredConsent: Codable, Sendable, Equatable {

@@ -470,32 +470,58 @@ actor AppActorIntegrationContextManager {
             }
             let coalescedQueue = Self.coalesceClearCommands(filteredQueue).commands
 
-            var queueSaved = true
-            if coalescedQueue != loadedQueue {
+            var shouldDeleteActiveProof = false
+            if hasNarrowingForOutgoingUser, let activeProof {
+                var wroteNarrowingProof = false
                 do {
-                    try self.saveQueue(coalescedQueue)
+                    try self.proofStore.writeProof(activeProof, account: self.narrowingProofAccount)
+                    wroteNarrowingProof = true
                 } catch {
-                    queueSaved = false
-                    Log.identity.warn("Keychain unavailable saving narrowed queue during logout (preserving ciphertext): \(error.localizedDescription)")
+                    Log.identity.warn("Keychain unavailable writing narrowing proof; preserving queue ciphertext and active proof")
                 }
-            }
 
-            var shouldDeleteActiveProof = queueSaved
-            if queueSaved {
-                if hasNarrowingForOutgoingUser, let activeProof {
-                    do {
-                        try self.proofStore.writeProof(activeProof, account: self.narrowingProofAccount)
-                        self.metadata.narrowingSession = IntegrationNarrowingSessionMeta(
-                            userId: appUserId,
-                            installId: installId,
-                            sessionId: active.sessionId,
-                            environment: active.environment
-                        )
-                    } catch {
-                        shouldDeleteActiveProof = false
-                        Log.identity.warn("Keychain unavailable writing narrowing proof; preserving existing narrowing state and active proof")
+                if wroteNarrowingProof {
+                    var queueSaved = true
+                    if coalescedQueue != loadedQueue {
+                        do {
+                            try self.saveQueue(coalescedQueue)
+                        } catch {
+                            queueSaved = false
+                            Log.identity.warn("Keychain unavailable saving narrowed queue during logout (preserving ciphertext): \(error.localizedDescription)")
+                        }
                     }
-                } else if !coalescedQueue.contains(where: { $0.isNarrowing }) {
+                    self.metadata.narrowingSession = IntegrationNarrowingSessionMeta(
+                        userId: appUserId,
+                        installId: installId,
+                        sessionId: active.sessionId,
+                        environment: active.environment,
+                        usesActiveProofSlot: false
+                    )
+                    shouldDeleteActiveProof = queueSaved
+                } else if self.metadata.narrowingSession == nil {
+                    // Transient Keychain write failure with no prior narrowing session:
+                    // keep queue ciphertext and activeProofAccount intact so flushNarrowingQueueIfNeeded
+                    // can drain matching narrowing-eligible commands before the next session overwrites it.
+                    self.metadata.narrowingSession = IntegrationNarrowingSessionMeta(
+                        userId: appUserId,
+                        installId: installId,
+                        sessionId: active.sessionId,
+                        environment: active.environment,
+                        usesActiveProofSlot: true
+                    )
+                }
+            } else {
+                var queueSaved = true
+                if coalescedQueue != loadedQueue {
+                    do {
+                        try self.saveQueue(coalescedQueue)
+                    } catch {
+                        queueSaved = false
+                        Log.identity.warn("Keychain unavailable saving narrowed queue during logout (preserving ciphertext): \(error.localizedDescription)")
+                    }
+                }
+                shouldDeleteActiveProof = queueSaved
+                if queueSaved, !coalescedQueue.contains(where: { $0.isNarrowing }) {
                     self.proofStore.deleteProof(account: self.narrowingProofAccount)
                     self.metadata.narrowingSession = nil
                     self.removeNarrowingCommands()
@@ -862,22 +888,8 @@ actor AppActorIntegrationContextManager {
         appUserId: String,
         preservingDeniedPurposes: Set<String> = []
     ) {
+        _ = preservingDeniedPurposes
         metadata.stateUserId = appUserId
-        let pendingDeniedPurposes: Set<String>?
-        do {
-            let queue = try loadQueue()
-            var denied = Set<String>()
-            for entry in queue where entry.userId == appUserId && !entry.isNarrowing {
-                if case let .setConsent(_, purpose, decision, _, _) = entry.command,
-                   decision == AppActorIntegrationConsentDecision.denied.rawValue {
-                    denied.insert(purpose)
-                }
-            }
-            pendingDeniedPurposes = denied
-        } catch {
-            // Keychain/decrypt error: preserve locallyDeniedPurposes until queue is readable.
-            pendingDeniedPurposes = nil
-        }
 
         var nextConsents: [String: IntegrationStoredConsent] = [:]
         for (purpose, snapshot) in state.consents {
@@ -888,12 +900,9 @@ actor AppActorIntegrationContextManager {
             )
             if snapshot.decision == AppActorIntegrationConsentDecision.denied.rawValue {
                 metadata.locallyDeniedPurposes.insert(purpose)
-            } else if snapshot.decision == AppActorIntegrationConsentDecision.granted.rawValue,
-                      let pendingDeniedPurposes,
-                      !pendingDeniedPurposes.contains(purpose),
-                      !preservingDeniedPurposes.contains(purpose) {
-                metadata.locallyDeniedPurposes.remove(purpose)
             }
+            // Never remove from locallyDeniedPurposes during GET refresh; only an explicit
+            // set_consent(granted) confirmed as applied/duplicate by the server clears it.
         }
         metadata.consents = nextConsents
 
@@ -1051,19 +1060,8 @@ actor AppActorIntegrationContextManager {
         while true {
             try await ensureCurrent(isCurrent)
             let loaded = try loadQueue()
-            var sanitized = loaded
-            let legacyIDFAEntries = loaded.filter { Self.isLiveOnlyAdvertisingDeviceId($0.command) }
-            if !legacyIDFAEntries.isEmpty {
-                let idfaEligible: Bool
-                if self.isConsentGrantedLocally(for: .advertising) {
-                    idfaEligible = (await self.deviceIdentifierProvider.trackingAuthorizedIDFA()) != nil
-                } else {
-                    idfaEligible = false
-                }
-                if !idfaEligible {
-                    sanitized.removeAll { Self.isLiveOnlyAdvertisingDeviceId($0.command) }
-                }
-            }
+            // Unconditionally drop any legacy persisted `idfa` entry; IDFA is live-send only.
+            let sanitized = loaded.filter { !Self.isLiveOnlyAdvertisingDeviceId($0.command) }
             let coalescedResult = Self.coalesceClearCommands(sanitized)
             if sanitized.count != loaded.count || !coalescedResult.removedOperationIds.isEmpty {
                 try saveQueue(coalescedResult.commands)
@@ -1377,10 +1375,13 @@ actor AppActorIntegrationContextManager {
 
     private func flushNarrowingQueueIfNeeded(isCurrent: () async -> Bool) async {
         guard let narrowing = metadata.narrowingSession else { return }
+        let proofAccount = (narrowing.usesActiveProofSlot == true)
+            ? activeProofAccount
+            : narrowingProofAccount
 
         let proof: String?
         do {
-            proof = try proofStore.readProof(account: narrowingProofAccount)
+            proof = try proofStore.readProof(account: proofAccount)
         } catch {
             Log.sdk.warn("Keychain unavailable reading narrowing proof; preserving narrowing state for retry: \(error.localizedDescription)")
             return
@@ -1409,7 +1410,7 @@ actor AppActorIntegrationContextManager {
         }
 
         let narrowingCommands = coalescedResult.commands.filter {
-            $0.isNarrowing && $0.userId == narrowing.userId && $0.installId == narrowing.installId
+            Self.isNarrowingCandidate($0, for: narrowing)
         }
         guard !narrowingCommands.isEmpty else {
             clearNarrowingState()
@@ -1426,7 +1427,8 @@ actor AppActorIntegrationContextManager {
                     isNarrowing: true,
                     isCurrent: isCurrent
                 )
-            } catch let error as AppActorError where error.httpStatus == 403 && error.isSignatureVerified {
+            } catch let error as AppActorError
+                where (error.httpStatus == 403 || error.httpStatus == 404) && error.isSignatureVerified {
                 clearNarrowingState()
                 return
             } catch let error as AppActorError
@@ -1440,7 +1442,7 @@ actor AppActorIntegrationContextManager {
         }
 
         do {
-            let remaining = try loadQueue().filter { $0.isNarrowing }
+            let remaining = try loadQueue().filter { Self.isNarrowingCandidate($0, for: narrowing) }
             if remaining.isEmpty {
                 clearNarrowingState()
             }
@@ -1450,10 +1452,30 @@ actor AppActorIntegrationContextManager {
     }
 
     private func clearNarrowingState() {
-        proofStore.deleteProof(account: narrowingProofAccount)
+        let narrowing = metadata.narrowingSession
+        if narrowing?.usesActiveProofSlot == true {
+            if metadata.activeSession == nil {
+                proofStore.deleteProof(account: activeProofAccount)
+            }
+        } else {
+            proofStore.deleteProof(account: narrowingProofAccount)
+        }
         metadata.narrowingSession = nil
-        removeNarrowingCommands()
+        removeNarrowingCommands(matching: narrowing)
         persistMetadata()
+    }
+
+    private static func isNarrowingCandidate(
+        _ entry: PendingIntegrationCommand,
+        for narrowing: IntegrationNarrowingSessionMeta
+    ) -> Bool {
+        if entry.isNarrowing {
+            return entry.userId == narrowing.userId && entry.installId == narrowing.installId
+        }
+        return entry.userId == narrowing.userId
+            && entry.installId == narrowing.installId
+            && entry.sessionId == narrowing.sessionId
+            && entry.command.isNarrowingAllowed
     }
 
     private func invalidateActiveSessionAndDropQueuedWrites(forUserId userId: String) {
@@ -1790,11 +1812,16 @@ actor AppActorIntegrationContextManager {
         }
     }
 
-    private func removeNarrowingCommands() {
+    private func removeNarrowingCommands(matching narrowing: IntegrationNarrowingSessionMeta? = nil) {
         do {
             var queue = try loadQueue()
             let before = queue.count
-            queue.removeAll { $0.isNarrowing }
+            queue.removeAll { entry in
+                if let narrowing {
+                    return Self.isNarrowingCandidate(entry, for: narrowing)
+                }
+                return entry.isNarrowing
+            }
             if queue.count != before {
                 try saveQueue(queue)
             }

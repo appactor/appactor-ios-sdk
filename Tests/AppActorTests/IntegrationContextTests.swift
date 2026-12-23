@@ -1650,4 +1650,252 @@ final class IntegrationContextTests: XCTestCase {
         }
         XCTAssertEqual(client.getCustomerCalls.count, 0)
     }
+
+    // MARK: 10. Blok 5B Wave 3 Review Fixes
+
+    func testConsentVersionConflictFollowedByContextRefreshKeepsLocalDenialEnforced() async throws {
+        let client = MockPaymentClient()
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_w3_local_deny_refresh",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: InMemoryIntegrationQueueBlobStore()
+        )
+
+        try await manager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u_w3_deny", isAnonymous: false, isCurrent: { true })
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_w3_deny", isAnonymous: false, isCurrent: { true })
+
+        // Denial conflicts with server returning advertising=granted.
+        client.postIntegrationContextHandler = { userId, req, _ in
+            let cmd = req.commands[0]
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: [IntegrationContextItemResultDTO(
+                    operationId: cmd.operationId, kind: "set_consent", scopeKind: "user", scopeId: userId,
+                    key: nil, purpose: "advertising", clientSeq: nil, version: 5,
+                    currentServerVersion: nil, currentConsentVersion: nil,
+                    status: "conflict", reason: "consent_version_conflict",
+                    currentConsent: IntegrationConsentSnapshotDTO(
+                        purpose: "advertising", decision: "granted", policyVersion: "id-p1", version: 5
+                    )
+                )]
+            )
+        }
+        do {
+            try await manager.setConsent(purpose: .advertising, decision: .denied, appUserId: "u_w3_deny", isAnonymous: false, isCurrent: { true })
+            XCTFail("Expected CONSENT_VERSION_CONFLICT")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_VERSION_CONFLICT")
+        }
+
+        // Context refresh GET triggered by consent_version_mismatch on another purpose returns granted for both.
+        let getsBefore = client.getIntegrationContextCalls.count
+        client.getIntegrationContextHandler = { _, installId, _ in
+            IntegrationContextStateResponseDTO(
+                schemaVersion: 1, installId: installId,
+                consents: [
+                    "advertising": IntegrationConsentSnapshotDTO(purpose: "advertising", decision: "granted", policyVersion: "id-p1", version: 5),
+                    "attribution": IntegrationConsentSnapshotDTO(purpose: "attribution", decision: "granted", policyVersion: "id-p1", version: 6)
+                ],
+                identifiers: []
+            )
+        }
+        client.postIntegrationContextHandler = { _, req, _ in
+            let cmd = req.commands[0]
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: [IntegrationContextItemResultDTO(
+                    operationId: cmd.operationId, kind: "set_identifier", scopeKind: "install", scopeId: req.installId,
+                    key: "appsflyer_id", purpose: nil, clientSeq: 1, version: nil,
+                    currentServerVersion: nil, currentConsentVersion: 6,
+                    status: "conflict", reason: "consent_version_mismatch", currentConsent: nil
+                )]
+            )
+        }
+        do {
+            try await manager.setIdentifiers([.appsFlyerId: "af_w3"], appUserId: "u_w3_deny", isAnonymous: false, isCurrent: { true })
+            XCTFail("Expected CONSENT_VERSION_MISMATCH")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_VERSION_MISMATCH")
+        }
+
+        XCTAssertEqual(client.getIntegrationContextCalls.count, getsBefore + 1)
+        let meta = await manager.currentMetadataSnapshot()
+        XCTAssertTrue(meta.locallyDeniedPurposes.contains("advertising"))
+        do {
+            try await manager.setIdentifiers([.metaFbc: "fbc_blocked"], appUserId: "u_w3_deny", isAnonymous: false, isCurrent: { true })
+            XCTFail("Expected CONSENT_DENIED")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.code, "CONSENT_DENIED")
+        }
+    }
+
+    func testLegacyQueuedIDFADroppedUnconditionallyWhenATTAuthorizedAndAdvertisingGranted() async throws {
+        let client = MockPaymentClient()
+        let queueCrypto = TestQueueCrypto()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let validIDFA = "11111111-2222-4333-8444-555555555555"
+        let validIDFV = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_w3_drop_idfa",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: InMemoryProofStore(),
+            queueCrypto: queueCrypto,
+            queueBlobStore: queueStore,
+            deviceIdentifierProvider: MockDeviceIdentifierProvider(idfa: validIDFA, idfv: validIDFV)
+        )
+
+        try await manager.setConsent(purpose: .advertising, decision: .granted, appUserId: "u_w3_idfa", isAnonymous: false, isCurrent: { true })
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_w3_idfa", isAnonymous: false, isCurrent: { true })
+
+        let meta = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(meta.installId)
+        let sessionId = try XCTUnwrap(meta.activeSession?.sessionId)
+        let legacyEntry = PendingIntegrationCommand(
+            userId: "u_w3_idfa", installId: installId, sessionId: sessionId, environment: .production,
+            isNarrowing: false, purpose: "advertising",
+            command: .setIdentifier(
+                operationId: "op_legacy_idfa_auth", scopeKind: "install", scopeId: installId,
+                key: "idfa", value: validIDFA, clientSeq: 99,
+                expectedConsentVersion: 1, expectedServerVersion: nil,
+                observedAt: "2026-12-23T00:00:00.000Z"
+            )
+        )
+        let projectScope = AppActorCacheResource.apiKeyHash("pk_test_w3_drop_idfa")
+        let sealedLegacy = try XCTUnwrap(queueCrypto.seal(JSONEncoder().encode([legacyEntry]), cacheKey: "integration-queue-v1:\(projectScope)"))
+        try queueStore.write(sealedLegacy)
+
+        let callsBeforeFlush = client.postIntegrationContextCalls.count
+        try await manager.setIdentifiers([.appsFlyerId: "af_flush_trigger"], appUserId: "u_w3_idfa", isAnonymous: false, isCurrent: { true })
+
+        let sentCommands = client.postIntegrationContextCalls.dropFirst(callsBeforeFlush).flatMap(\.request.commands)
+        XCTAssertFalse(sentCommands.contains {
+            if case let .setIdentifier(_, _, _, key, _, _, _, _, _) = $0 { return key == "idfa" }
+            return false
+        })
+        let remainingQueue = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(remainingQueue.isEmpty)
+    }
+
+    func testPrivacyManifestDisablesTrackingWithoutTrackingDomainsKey() throws {
+        let manifestURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/AppActor/Resources/PrivacyInfo.xcprivacy")
+        let data = try Data(contentsOf: manifestURL)
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["NSPrivacyTracking"] as? Bool, false)
+        XCTAssertNil(plist["NSPrivacyTrackingDomains"])
+    }
+
+    func testLogoutNarrowingProofWriteFailureFlushesViaActiveProofSlotBeforeNextSession() async throws {
+        let client = MockPaymentClient()
+        let proofStore = InMemoryProofStore()
+        let queueStore = InMemoryIntegrationQueueBlobStore()
+        let events = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let projectScope = AppActorCacheResource.apiKeyHash("pk_test_w3_active_fallback")
+        let activeAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "active")
+        let narrowingAccount = AppActorIntegrationProofKeychain.account(projectScope: projectScope, slot: "narrowing")
+
+        client.createIntegrationSessionHandler = { userId, req in
+            if userId == "u_w3_next" {
+                let activeBeforeNext = try? proofStore.readProof(account: activeAccount)
+                events.withLock { $0.append("createSession:\(userId):activeNil=\(activeBeforeNext == nil)") }
+            }
+            return IntegrationSessionResponseDTO(
+                sessionId: "sess_\(userId)", installId: req.installId, environment: req.environment,
+                status: "active", installProof: "proof_\(userId)_1234567890", createdAt: nil
+            )
+        }
+        client.postIntegrationContextHandler = { userId, req, proof in
+            let opIds = req.commands.map(\.operationId).joined(separator: ",")
+            events.withLock { $0.append("post:\(userId):\(proof):\(opIds)") }
+            return IntegrationContextWriteResponseDTO(
+                schemaVersion: 1, installId: req.installId, sessionMode: "active",
+                results: req.commands.map { cmd in
+                    let isConsent: Bool
+                    if case .setConsent = cmd { isConsent = true } else { isConsent = false }
+                    return IntegrationContextItemResultDTO(
+                        operationId: cmd.operationId, kind: isConsent ? "set_consent" : "clear_identifier",
+                        scopeKind: isConsent ? "user" : "install", scopeId: isConsent ? userId : req.installId,
+                        key: isConsent ? nil : "appsflyer_id", purpose: isConsent ? "attribution" : nil,
+                        clientSeq: isConsent ? nil : 10, version: 1,
+                        currentServerVersion: nil, currentConsentVersion: nil,
+                        status: "applied", reason: nil,
+                        currentConsent: isConsent
+                            ? IntegrationConsentSnapshotDTO(purpose: "attribution", decision: "granted", policyVersion: "id-p1", version: 1)
+                            : nil
+                    )
+                }
+            )
+        }
+
+        let manager = AppActorIntegrationContextManager(
+            apiKey: "pk_test_w3_active_fallback",
+            environmentOverride: .production,
+            storage: InMemoryPaymentStorage(),
+            client: client,
+            proofStore: proofStore,
+            queueCrypto: TestQueueCrypto(),
+            queueBlobStore: queueStore
+        )
+
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_w3_out", isAnonymous: false, isCurrent: { true })
+        let outMeta = await manager.currentMetadataSnapshot()
+        let installId = try XCTUnwrap(outMeta.installId)
+        let outSessionId = try XCTUnwrap(outMeta.activeSession?.sessionId)
+
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_w3_out", installId: installId, sessionId: outSessionId,
+            environment: .production, isNarrowing: false, purpose: "attribution",
+            command: .setIdentifier(
+                operationId: "op_drop_set", scopeKind: "install", scopeId: installId,
+                key: "appsflyer_id", value: "af_secret", clientSeq: 9,
+                expectedConsentVersion: 1, expectedServerVersion: nil,
+                observedAt: "2026-12-23T00:00:00.000Z"
+            )
+        ))
+        try await manager.enqueuePendingCommandForTesting(PendingIntegrationCommand(
+            userId: "u_w3_out", installId: installId, sessionId: outSessionId,
+            environment: .production, isNarrowing: false, purpose: "attribution",
+            command: .clearIdentifier(
+                operationId: "op_narrow_fallback", scopeKind: "install", scopeId: installId,
+                key: "appsflyer_id", clientSeq: 10, observedAt: "2026-12-23T00:00:01.000Z"
+            )
+        ))
+
+        // Transient Keychain write failure on narrowingProofAccount during logout with no prior narrowingSession.
+        proofStore.failWrites = true
+        await manager.handleLogout(appUserId: "u_w3_out")
+        proofStore.failWrites = false
+
+        let afterLogout = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterLogout.activeSession)
+        XCTAssertEqual(afterLogout.narrowingSession?.userId, "u_w3_out")
+        XCTAssertEqual(afterLogout.narrowingSession?.sessionId, outSessionId)
+        XCTAssertEqual(afterLogout.narrowingSession?.usesActiveProofSlot, true)
+        XCTAssertNil(try proofStore.readProof(account: narrowingAccount))
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_w3_out_1234567890")
+        let queuedAfterLogout = try await manager.pendingQueueSnapshot()
+        XCTAssertTrue(queuedAfterLogout.contains { $0.command.operationId == "op_narrow_fallback" && !$0.isNarrowing })
+
+        // Next user session trigger flushes outgoing narrowing clear via active slot BEFORE creating u_w3_next session.
+        events.withLock { $0.removeAll() }
+        try await manager.setConsent(purpose: .attribution, decision: .granted, appUserId: "u_w3_next", isAnonymous: false, isCurrent: { true })
+
+        let observedEvents = events.withLock { $0 }
+        XCTAssertEqual(observedEvents.first, "post:u_w3_out:proof_u_w3_out_1234567890:op_narrow_fallback")
+        XCTAssertTrue(observedEvents.contains("createSession:u_w3_next:activeNil=true"))
+        XCTAssertFalse(observedEvents.contains { $0.contains("op_drop_set") })
+        let afterNext = await manager.currentMetadataSnapshot()
+        XCTAssertNil(afterNext.narrowingSession)
+        XCTAssertEqual(try proofStore.readProof(account: activeAccount), "proof_u_w3_next_1234567890")
+    }
 }
