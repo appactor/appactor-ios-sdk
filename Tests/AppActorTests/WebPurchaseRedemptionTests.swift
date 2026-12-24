@@ -507,4 +507,99 @@ final class WebPurchaseRedemptionTests: XCTestCase {
         XCTAssertFalse(isFresh, "Transient follow-up failure must reset cache freshness")
         await sdk.reset()
     }
+
+    #if DEBUG
+    @MainActor
+    func testRedeemWebPurchaseDoesNotPublishWhenIdentityGateFlipsBusyDuringCacheClear() async throws {
+        let sdk = AppActor.shared
+        await sdk.reset()
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("redeem-gate-clear-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let user = "user_a"
+        let proInfo = AppActorCustomerInfo(
+            entitlements: ["pro": AppActorEntitlementInfo(id: "pro", isActive: true, store: .stripe)],
+            appUserId: user
+        )
+        let mock = MockPaymentClient()
+        mock.postRedeemStripeHandler = { _ in
+            .success(
+                customerInfo: proInfo,
+                syncedTransactions: 1,
+                ownershipTransferred: false,
+                requestId: "r_gate_clear",
+                signatureVerified: true
+            )
+        }
+        mock.getCustomerHandler = { _, _ in
+            .fresh(proInfo, eTag: "\"v1\"", requestId: "r_cust_gate", signatureVerified: true)
+        }
+
+        try sdk.configureInternal(
+            AppActorPaymentConfiguration(apiKey: "pk_test_redeem_gate_clear", appUserId: user),
+            testClient: mock,
+            baseStorage: InMemoryPaymentStorage(),
+            directory: dir
+        )
+
+        var listenerUpdates: [AppActorCustomerInfo] = []
+        sdk.onCustomerInfoChanged = { listenerUpdates.append($0) }
+        defer { sdk.onCustomerInfoChanged = nil }
+
+        let rcManager = try XCTUnwrap(sdk.remoteConfigManager)
+        let redemption = try XCTUnwrap(AppActorWebPurchaseRedemption(token: String(repeating: "f", count: 43)))
+        let acquireGateDuringClearCache: @Sendable () async -> Void = {
+            try? await sdk.paymentContext.identityGate.acquire()
+        }
+
+        // Case 1: Fresh follow-up snapshot path
+        await rcManager.setClearCacheHookForTesting(acquireGateDuringClearCache)
+        let freshResult = await sdk.redeemWebPurchase(redemption)
+        await rcManager.setClearCacheHookForTesting(nil)
+        XCTAssertTrue(sdk.paymentContext.identityGate.busy, "Hook must have acquired identityGate during clearCache")
+        sdk.paymentContext.identityGate.release()
+
+        if case .error(let error) = freshResult {
+            XCTAssertEqual(error.code, AppActorError.stateChangedDuringOperation.code)
+        } else {
+            XCTFail("Expected .error(.stateChangedDuringOperation) on fresh path")
+        }
+        XCTAssertNil(sdk.customerInfo.appUserId)
+        XCTAssertFalse(sdk.customerInfo.hasActiveEntitlement("pro"))
+        XCTAssertTrue(listenerUpdates.isEmpty)
+
+        // Case 2: Fallback snapshot path (transient follow-up GET failure)
+        mock.getCustomerHandler = { _, _ in
+            throw AppActorError.networkError(URLError(.timedOut))
+        }
+        await rcManager.setClearCacheHookForTesting(acquireGateDuringClearCache)
+        let fallbackResult = await sdk.redeemWebPurchase(redemption)
+        await rcManager.setClearCacheHookForTesting(nil)
+        XCTAssertTrue(sdk.paymentContext.identityGate.busy, "Hook must have acquired identityGate during fallback clearCache")
+        sdk.paymentContext.identityGate.release()
+
+        if case .error(let error) = fallbackResult {
+            XCTAssertEqual(error.code, AppActorError.stateChangedDuringOperation.code)
+        } else {
+            XCTFail("Expected .error(.stateChangedDuringOperation) on fallback path")
+        }
+        XCTAssertNil(sdk.customerInfo.appUserId)
+        XCTAssertFalse(sdk.customerInfo.hasActiveEntitlement("pro"))
+        XCTAssertTrue(listenerUpdates.isEmpty)
+
+        // Case 3: Stale expectedSession is rejected before publishing
+        let accepted = await sdk.setCustomerInfoIfIdentityMatches(
+            proInfo,
+            expectedAppUserId: user,
+            isMutation: true,
+            expectedSession: sdk.sessionGeneration &+ 1,
+            requireIdleIdentityGate: true
+        )
+        XCTAssertFalse(accepted)
+        XCTAssertTrue(listenerUpdates.isEmpty)
+
+        await sdk.reset()
+    }
+    #endif
 }

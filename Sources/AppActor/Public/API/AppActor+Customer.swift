@@ -571,13 +571,17 @@ extension AppActor {
         expectedAppUserId: String,
         isMutation: Bool = false,
         expectedMutationGeneration: UInt64? = nil,
-        fromOfflineCacheFallback: Bool = false
+        fromOfflineCacheFallback: Bool = false,
+        expectedSession: UInt64? = nil,
+        requireIdleIdentityGate: Bool = false
     ) async -> Bool {
-        let session = sessionGeneration
+        let session = expectedSession ?? sessionGeneration
         let identity = paymentContext.identityGeneration
         // A newer snapshot, a mutation or an identity switch can land during a cache clear.
         func canPublish() -> Bool {
-            sessionGeneration == session && paymentContext.identityGeneration == identity &&
+            let sessionCurrent = expectedSession.map(isSessionCurrent) ?? (sessionGeneration == session)
+            let gateIdle = !requireIdleIdentityGate || !paymentContext.identityGate.busy
+            return sessionCurrent && gateIdle && paymentContext.identityGeneration == identity &&
                 isPublishable(
                     info,
                     expectedAppUserId: expectedAppUserId,

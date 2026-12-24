@@ -85,7 +85,13 @@ extension AppActor {
                             return .error(.stateChangedDuringOperation)
                         }
                         paymentContext.customerMutationGeneration &+= 1
-                        await setCustomerInfoIfIdentityMatches(freshInfo, expectedAppUserId: appUserId, isMutation: true)
+                        await setCustomerInfoIfIdentityMatches(
+                            freshInfo,
+                            expectedAppUserId: appUserId,
+                            isMutation: true,
+                            expectedSession: session,
+                            requireIdleIdentityGate: true
+                        )
                         guard isStateCurrent() else {
                             return .error(.stateChangedDuringOperation)
                         }
@@ -117,7 +123,13 @@ extension AppActor {
                     AppActorVerificationResult.from(signatureVerified: signatureVerified)
                 )
                 paymentContext.customerMutationGeneration &+= 1
-                await setCustomerInfoIfIdentityMatches(verifiedFallback, expectedAppUserId: appUserId, isMutation: true)
+                await setCustomerInfoIfIdentityMatches(
+                    verifiedFallback,
+                    expectedAppUserId: appUserId,
+                    isMutation: true,
+                    expectedSession: session,
+                    requireIdleIdentityGate: true
+                )
                 guard isStateCurrent() else {
                     return .error(.stateChangedDuringOperation)
                 }
