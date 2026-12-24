@@ -690,6 +690,9 @@ final class AppActorPaymentClient: AppActorPaymentClientProtocol, Sendable {
                 }
 
             case 404:
+                if parseErrorEnvelope(from: data)?.code?.lowercased() == "redemption_token_expired" {
+                    return .expired
+                }
                 return .invalidToken
 
             case 409:

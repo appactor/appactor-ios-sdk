@@ -1012,6 +1012,7 @@ extension AppActor {
         paymentContext.customerInfoSourceUserId = nil
         paymentContext.lastObservedActiveEntitlementKeys = []
         paymentContext.unresolvedVerifiedAppleRevocations.removeAll()
+        paymentContext.clearRedemptionRetryKeys()
         paymentContext.isPurchaseInProgress = false
         paymentContext.preparedSessionGeneration = nil
         paymentRemoteConfigs = nil

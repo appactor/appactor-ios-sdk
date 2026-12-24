@@ -53,6 +53,13 @@ actor AppActorRemoteConfigManager {
     /// Advances on every `clearCache(appUserId:)`, for a disk read that no fetch in flight guards.
     private var clearCount: UInt64 = 0
     private var revalidating: [CacheContext: CacheContext] = [:]
+    #if DEBUG
+    private var clearCacheHook: (@Sendable () async -> Void)?
+
+    func setClearCacheHookForTesting(_ hook: (@Sendable () async -> Void)?) {
+        clearCacheHook = hook
+    }
+    #endif
 
     // MARK: - TTL
 
@@ -200,6 +207,11 @@ actor AppActorRemoteConfigManager {
         if let last = lastCacheContext, appUserIdsToClear.contains(last.appUserId) {
             lastCacheContext = nil
         }
+        #if DEBUG
+        if let clearCacheHook {
+            await clearCacheHook()
+        }
+        #endif
         await etagManager.clearRemoteConfigs(appUserId: normalized)
         if normalized != nil {
             await etagManager.clearRemoteConfigs(appUserId: nil)

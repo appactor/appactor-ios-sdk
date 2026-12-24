@@ -48,6 +48,12 @@ struct RedeemWebPurchaseRequest: AppActorPluginRequest {
                 customerInfo: nil,
                 error: nil
             ))
+        case .expired:
+            return .encoding(PluginWebPurchaseRedemptionResult(
+                result: "expired",
+                customerInfo: nil,
+                error: nil
+            ))
         case .alreadyOwned:
             return .encoding(PluginWebPurchaseRedemptionResult(
                 result: "already_owned",
