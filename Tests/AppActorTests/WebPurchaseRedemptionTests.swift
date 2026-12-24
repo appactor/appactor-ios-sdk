@@ -134,16 +134,38 @@ final class WebPurchaseRedemptionTests: XCTestCase {
         )
         let req = AppActorStripeRedemptionRequest(appUserId: "buyer", token: String(repeating: "a", count: 43))
 
-        // 200 success with nonce header
+        // 200 success with nonce header and camelCase retryKey
         var seenNonce: String?
+        var seenBodyJSON: [String: Any]?
         StubProtocol.handler = { request in
             seenNonce = request.value(forHTTPHeaderField: "X-AppActor-Nonce")
+            var body = request.httpBody
+            if body == nil, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buffer = [UInt8](repeating: 0, count: 1024)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    guard count > 0 else { break }
+                    data.append(buffer, count: count)
+                }
+                body = data
+            }
+            if let body {
+                seenBodyJSON = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            }
             return (200, Data("""
             {"customerInfo":{"appUserId":"buyer","entitlements":{},"subscriptions":{},"nonSubscriptions":{}},"syncedTransactions":1,"ownershipTransferred":true,"requestId":"r1"}
             """.utf8))
         }
         StubProtocol.requestCount = 0
-        if case .success(let info, let synced, let transferred, let requestId, _) = try await client.postRedeemStripe(req) {
+        let retryReq = AppActorStripeRedemptionRequest(
+            appUserId: "buyer",
+            token: String(repeating: "a", count: 43),
+            retryKey: "rk_test_123"
+        )
+        if case .success(let info, let synced, let transferred, let requestId, _) = try await client.postRedeemStripe(retryReq) {
             XCTAssertEqual(info.appUserId, "buyer")
             XCTAssertEqual(synced, 1)
             XCTAssertTrue(transferred)
@@ -152,11 +174,36 @@ final class WebPurchaseRedemptionTests: XCTestCase {
             XCTFail("Expected .success")
         }
         XCTAssertNotNil(seenNonce)
+        XCTAssertEqual(seenBodyJSON?["retryKey"] as? String, "rk_test_123")
         XCTAssertEqual(StubProtocol.requestCount, 1)
 
-        // 404 -> .invalidToken
+        // 404 redemption_token_expired -> .expired
+        StubProtocol.handler = { _ in (404, Data("{\"error\":{\"code\":\"redemption_token_expired\",\"message\":\"Expired\"},\"requestId\":\"r_exp\"}".utf8)) }
+        if case .expired = try await client.postRedeemStripe(req) {} else { XCTFail("Expected .expired") }
+
+        // 404 (plain / other code) -> .invalidToken
         StubProtocol.handler = { _ in (404, Data("{\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"Not found\"},\"requestId\":\"r2\"}".utf8)) }
         if case .invalidToken = try await client.postRedeemStripe(req) {} else { XCTFail("Expected .invalidToken") }
+
+        // 422 stripe_purchase_not_found -> throws error
+        StubProtocol.handler = { _ in (422, Data("{\"error\":{\"code\":\"stripe_purchase_not_found\",\"message\":\"Missing\"},\"requestId\":\"r422\"}".utf8)) }
+        do {
+            _ = try await client.postRedeemStripe(req)
+            XCTFail("Expected throw for 422")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.httpStatus, 422)
+            XCTAssertEqual(error.code, "stripe_purchase_not_found")
+        }
+
+        // 403 stripe_permission_denied -> throws error
+        StubProtocol.handler = { _ in (403, Data("{\"error\":{\"code\":\"stripe_permission_denied\",\"message\":\"Denied\"},\"requestId\":\"r403\"}".utf8)) }
+        do {
+            _ = try await client.postRedeemStripe(req)
+            XCTFail("Expected throw for 403")
+        } catch let error as AppActorError {
+            XCTAssertEqual(error.httpStatus, 403)
+            XCTAssertEqual(error.code, "stripe_permission_denied")
+        }
 
         // 409 already_owned -> .alreadyOwned
         StubProtocol.handler = { _ in (409, Data("{\"error\":{\"code\":\"already_owned\",\"message\":\"Owned\"},\"requestId\":\"r3\"}".utf8)) }
@@ -218,6 +265,174 @@ final class WebPurchaseRedemptionTests: XCTestCase {
 
         mock.postRedeemStripeHandler = { _ in .invalidToken }
         if case .invalidToken = await sdk.redeemWebPurchase(redemption) {} else { XCTFail("Expected .invalidToken") }
+
+        mock.postRedeemStripeHandler = { _ in .expired }
+        if case .expired = await sdk.redeemWebPurchase(redemption) {} else { XCTFail("Expected .expired") }
+    }
+
+    @MainActor
+    func testRedeemWebPurchaseFailsFastWhenIdentityGateBusy() async throws {
+        let sdk = AppActor.shared
+        await sdk.reset()
+
+        let mock = MockPaymentClient()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("redeem-busy-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try sdk.configureInternal(
+            AppActorPaymentConfiguration(apiKey: "pk_test_redeem_busy", appUserId: "buyer"),
+            testClient: mock,
+            baseStorage: InMemoryPaymentStorage(),
+            directory: dir
+        )
+
+        try await sdk.paymentContext.identityGate.acquire()
+        let redemption = try XCTUnwrap(AppActorWebPurchaseRedemption(token: String(repeating: "b", count: 43)))
+        let result = await sdk.redeemWebPurchase(redemption)
+        sdk.paymentContext.identityGate.release()
+
+        if case .error(let error) = result {
+            XCTAssertEqual(error.code, AppActorError.stateChangedDuringOperation.code)
+        } else {
+            XCTFail("Expected .error(.stateChangedDuringOperation)")
+        }
+        XCTAssertTrue(mock.postRedeemStripeCalls.isEmpty)
+        await sdk.reset()
+    }
+
+    @MainActor
+    func testRedeemWebPurchaseDropsResultWhenIdentityChangesDuringPostOrFollowUpGet() async throws {
+        let sdk = AppActor.shared
+        await sdk.reset()
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("redeem-race-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let redemption = try XCTUnwrap(AppActorWebPurchaseRedemption(token: String(repeating: "e", count: 43)))
+
+        // Case 1: Identity changes during POST
+        let mockPost = MockPaymentClient()
+        let postStarted = AsyncSignal()
+        let releasePost = AsyncSignal()
+        let stalePro = AppActorCustomerInfo(
+            entitlements: ["pro": AppActorEntitlementInfo(id: "pro", isActive: true, store: .stripe)],
+            appUserId: "user_a"
+        )
+        mockPost.postRedeemStripeHandler = { _ in
+            await postStarted.signal()
+            await releasePost.wait()
+            return .success(customerInfo: stalePro, syncedTransactions: 1, ownershipTransferred: false, requestId: "r_post", signatureVerified: true)
+        }
+        try sdk.configureInternal(
+            AppActorPaymentConfiguration(apiKey: "pk_test_redeem_race1", appUserId: "user_a"),
+            testClient: mockPost,
+            baseStorage: InMemoryPaymentStorage(),
+            directory: dir
+        )
+
+        let postTask = Task { await sdk.redeemWebPurchase(redemption) }
+        await postStarted.wait()
+        try await sdk.logIn(newAppUserId: "user_b")
+        await releasePost.signal()
+        let postResult = await postTask.value
+
+        if case .error(let error) = postResult {
+            XCTAssertEqual(error.code, AppActorError.stateChangedDuringOperation.code)
+        } else {
+            XCTFail("Expected .error(.stateChangedDuringOperation) when identity changes during POST")
+        }
+        XCTAssertEqual(sdk.customerInfo.appUserId, "user_b")
+        XCTAssertFalse(sdk.customerInfo.hasActiveEntitlement("pro"))
+
+        // Case 2: Identity changes during follow-up GET
+        await sdk.reset()
+        let mockGet = MockPaymentClient()
+        let getStarted = AsyncSignal()
+        let releaseGet = AsyncSignal()
+        mockGet.postRedeemStripeHandler = { _ in
+            .success(customerInfo: stalePro, syncedTransactions: 1, ownershipTransferred: false, requestId: "r_get", signatureVerified: true)
+        }
+        mockGet.getCustomerHandler = { userId, _ in
+            if userId == "user_a" {
+                await getStarted.signal()
+                await releaseGet.wait()
+                return .fresh(stalePro, eTag: "\"v1\"", requestId: "r_cust_a", signatureVerified: true)
+            }
+            return .fresh(AppActorCustomerInfo(appUserId: userId), eTag: nil, requestId: "r_cust_b", signatureVerified: true)
+        }
+        try sdk.configureInternal(
+            AppActorPaymentConfiguration(apiKey: "pk_test_redeem_race2", appUserId: "user_a"),
+            testClient: mockGet,
+            baseStorage: InMemoryPaymentStorage(),
+            directory: dir
+        )
+
+        let getTask = Task { await sdk.redeemWebPurchase(redemption) }
+        await getStarted.wait()
+        try await sdk.logIn(newAppUserId: "user_b")
+        await releaseGet.signal()
+        let getResult = await getTask.value
+
+        if case .error(let error) = getResult {
+            XCTAssertEqual(error.code, AppActorError.stateChangedDuringOperation.code)
+        } else {
+            XCTFail("Expected .error(.stateChangedDuringOperation) when identity changes during follow-up GET")
+        }
+        XCTAssertEqual(sdk.customerInfo.appUserId, "user_b")
+        XCTAssertFalse(sdk.customerInfo.hasActiveEntitlement("pro"))
+        await sdk.reset()
+    }
+
+    @MainActor
+    func testRedeemWebPurchaseRetryKeyFormatReuseAndIsolation() async throws {
+        let sdk = AppActor.shared
+        await sdk.reset()
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("redeem-rk-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let base64URLPattern = try NSRegularExpression(pattern: "^[A-Za-z0-9_-]{43}$")
+
+        let mock = MockPaymentClient()
+        mock.postRedeemStripeHandler = { _ in .invalidToken }
+        try sdk.configureInternal(
+            AppActorPaymentConfiguration(apiKey: "pk_test_redeem_rk", appUserId: "user_a"),
+            testClient: mock,
+            baseStorage: InMemoryPaymentStorage(),
+            directory: dir
+        )
+
+        let token1 = try XCTUnwrap(AppActorWebPurchaseRedemption(token: String(repeating: "x", count: 43)))
+        let token2 = try XCTUnwrap(AppActorWebPurchaseRedemption(token: String(repeating: "y", count: 43)))
+
+        _ = await sdk.redeemWebPurchase(token1)
+        _ = await sdk.redeemWebPurchase(token1)
+        _ = await sdk.redeemWebPurchase(token2)
+
+        let firstKey = try XCTUnwrap(mock.postRedeemStripeCalls[0].retryKey)
+        let secondKey = try XCTUnwrap(mock.postRedeemStripeCalls[1].retryKey)
+        let otherTokenKey = try XCTUnwrap(mock.postRedeemStripeCalls[2].retryKey)
+        XCTAssertEqual(base64URLPattern.numberOfMatches(in: firstKey, range: NSRange(location: 0, length: firstKey.utf16.count)), 1)
+        XCTAssertEqual(firstKey, secondKey, "Same (session, identity, appUserId, token) must reuse retryKey")
+        XCTAssertNotEqual(firstKey, otherTokenKey, "Different token must get a distinct retryKey")
+
+        // Identity change clears and isolates cache (even when re-entering same user ID)
+        try await sdk.logIn(newAppUserId: "user_a")
+        _ = await sdk.redeemWebPurchase(token1)
+        let afterLoginKey = try XCTUnwrap(mock.postRedeemStripeCalls[3].retryKey)
+        XCTAssertNotEqual(firstKey, afterLoginKey, "Identity transition must clear retryKey cache")
+
+        // Reset clears and isolates cache
+        await sdk.reset()
+        let mockAfterReset = MockPaymentClient()
+        mockAfterReset.postRedeemStripeHandler = { _ in .invalidToken }
+        try sdk.configureInternal(
+            AppActorPaymentConfiguration(apiKey: "pk_test_redeem_rk", appUserId: "user_a"),
+            testClient: mockAfterReset,
+            baseStorage: InMemoryPaymentStorage(),
+            directory: dir
+        )
+        _ = await sdk.redeemWebPurchase(token1)
+        let afterResetKey = try XCTUnwrap(mockAfterReset.postRedeemStripeCalls[0].retryKey)
+        XCTAssertNotEqual(afterLoginKey, afterResetKey, "Reset must clear retryKey cache")
+        await sdk.reset()
     }
 
     @MainActor

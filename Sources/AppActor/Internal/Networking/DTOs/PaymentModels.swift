@@ -242,6 +242,13 @@ enum AppActorPaymentValidation {
 struct AppActorStripeRedemptionRequest: Encodable, Sendable {
     let appUserId: String
     let token: String
+    let retryKey: String?
+
+    init(appUserId: String, token: String, retryKey: String? = nil) {
+        self.appUserId = appUserId
+        self.token = token
+        self.retryKey = retryKey
+    }
 }
 
 /// Internal result for `POST /v1/payment/redemptions/stripe`.
@@ -254,6 +261,7 @@ enum AppActorStripeRedemptionResponse: Sendable {
         signatureVerified: Bool
     )
     case invalidToken
+    case expired
     case alreadyOwned
 }
 

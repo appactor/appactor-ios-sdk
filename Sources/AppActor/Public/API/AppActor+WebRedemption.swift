@@ -33,56 +33,84 @@ extension AppActor {
               let appUserId = paymentStorage?.currentAppUserId else {
             return .error(.notConfigured)
         }
+        guard !paymentContext.identityGate.busy else {
+            return .error(.stateChangedDuringOperation)
+        }
 
         let session = sessionGeneration
         let identity = paymentContext.identityGeneration
         let manager = customerManager
+        let retryKey = paymentContext.redemptionRetryKey(
+            session: session,
+            identity: identity,
+            appUserId: appUserId,
+            token: redemption.token
+        )
+
+        func isStateCurrent() -> Bool {
+            isSessionCurrent(session)
+                && paymentContext.identityGeneration == identity
+                && paymentStorage?.currentAppUserId == appUserId
+                && !paymentContext.identityGate.busy
+        }
 
         do {
             let response = try await client.postRedeemStripe(
-                AppActorStripeRedemptionRequest(appUserId: appUserId, token: redemption.token)
+                AppActorStripeRedemptionRequest(
+                    appUserId: appUserId,
+                    token: redemption.token,
+                    retryKey: retryKey
+                )
             )
-            guard isSessionCurrent(session),
-                  paymentContext.identityGeneration == identity,
-                  paymentStorage?.currentAppUserId == appUserId else {
+            guard isStateCurrent() else {
                 return .error(.stateChangedDuringOperation)
             }
 
             switch response {
             case .invalidToken:
                 return .invalidToken
+            case .expired:
+                return .expired
             case .alreadyOwned:
                 return .alreadyOwned
             case .success(let fallbackInfo, _, _, _, let signatureVerified):
                 if let manager {
                     await manager.recordMutation(appUserId: appUserId)
+                    guard isStateCurrent() else {
+                        return .error(.stateChangedDuringOperation)
+                    }
                     do {
                         let freshInfo = try await manager.getCustomerInfo(appUserId: appUserId, forceRefresh: true)
-                        guard isSessionCurrent(session),
-                              paymentContext.identityGeneration == identity,
-                              paymentStorage?.currentAppUserId == appUserId else {
+                        guard isStateCurrent() else {
                             return .error(.stateChangedDuringOperation)
                         }
                         paymentContext.customerMutationGeneration &+= 1
                         await setCustomerInfoIfIdentityMatches(freshInfo, expectedAppUserId: appUserId, isMutation: true)
+                        guard isStateCurrent() else {
+                            return .error(.stateChangedDuringOperation)
+                        }
                         return .success(freshInfo)
-                    } catch let appError as AppActorError where appError.isTransient {
-                        Log.customer.warn("Customer refresh after web redemption failed transiently; using redemption snapshot")
-                    } catch is CancellationError {
-                        return .error(.networkError(CancellationError()))
-                    } catch let appError as AppActorError {
-                        // Non-transient failure on follow-up read: still surface the committed redemption snapshot
-                        // without poisoning the ETag cache.
-                        Log.customer.warn("Customer refresh after web redemption failed (\(appError.code ?? appError.kind.rawValue)); using redemption snapshot")
                     } catch {
-                        Log.customer.warn("Customer refresh after web redemption failed; using redemption snapshot")
-                    }
-                    guard isSessionCurrent(session),
-                          paymentContext.identityGeneration == identity,
-                          paymentStorage?.currentAppUserId == appUserId else {
-                        return .error(.stateChangedDuringOperation)
+                        guard isStateCurrent() else {
+                            return .error(.stateChangedDuringOperation)
+                        }
+                        if error is CancellationError {
+                            return .error(.networkError(CancellationError()))
+                        }
+                        if let appError = error as? AppActorError, appError.isTransient {
+                            Log.customer.warn("Customer refresh after web redemption failed transiently; using redemption snapshot")
+                        } else if let appError = error as? AppActorError {
+                            // Non-transient failure on follow-up read: still surface the committed redemption snapshot
+                            // without poisoning the ETag cache.
+                            Log.customer.warn("Customer refresh after web redemption failed (\(appError.code ?? appError.kind.rawValue)); using redemption snapshot")
+                        } else {
+                            Log.customer.warn("Customer refresh after web redemption failed; using redemption snapshot")
+                        }
                     }
                     await manager.resetFreshness(appUserId: appUserId)
+                    guard isStateCurrent() else {
+                        return .error(.stateChangedDuringOperation)
+                    }
                 }
 
                 let verifiedFallback = fallbackInfo.withVerification(
@@ -90,13 +118,21 @@ extension AppActor {
                 )
                 paymentContext.customerMutationGeneration &+= 1
                 await setCustomerInfoIfIdentityMatches(verifiedFallback, expectedAppUserId: appUserId, isMutation: true)
+                guard isStateCurrent() else {
+                    return .error(.stateChangedDuringOperation)
+                }
                 return .success(verifiedFallback)
             }
-        } catch let appError as AppActorError {
-            return .error(appError)
-        } catch is CancellationError {
-            return .error(.networkError(CancellationError()))
         } catch {
+            guard isStateCurrent() else {
+                return .error(.stateChangedDuringOperation)
+            }
+            if let appError = error as? AppActorError {
+                return .error(appError)
+            }
+            if error is CancellationError {
+                return .error(.networkError(CancellationError()))
+            }
             return .error(.networkError(error))
         }
     }

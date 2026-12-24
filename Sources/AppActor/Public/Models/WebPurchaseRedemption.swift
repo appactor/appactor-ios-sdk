@@ -88,9 +88,10 @@ public extension URL {
 public enum AppActorWebPurchaseRedemptionResult: Sendable {
     /// Redemption succeeded. Contains the latest server-authoritative ``AppActorCustomerInfo``.
     case success(AppActorCustomerInfo)
-    /// The token was rejected as missing, invalid, expired, or already redeemed.
-    /// The backend intentionally returns a uniform `404` for all four cases.
+    /// The token was rejected as missing, invalid, or already redeemed (`404`).
     case invalidToken
+    /// The redemption token has expired (`404 redemption_token_expired`).
+    case expired
     /// The purchase already belongs to another identified user (`409 already_owned`).
     case alreadyOwned
     /// A configuration, network, rate-limit, decoding, or server error occurred.

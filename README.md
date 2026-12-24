@@ -29,7 +29,7 @@ For a Swift package, add the dependency to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/appactor/appactor-ios-sdk.git", from: "0.0.2")
+    .package(url: "https://github.com/appactor/appactor-ios-sdk.git", from: "0.0.3")
 ]
 ```
 

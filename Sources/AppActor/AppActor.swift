@@ -1,6 +1,7 @@
 import Foundation
 import StoreKit
 import Combine
+import Security
 
 /// The main entry point for the AppActor SDK.
 ///
@@ -981,7 +982,50 @@ final class AppActorPaymentContext {
     /// Generation whose one-time launch preparation (`prepareSessionIfNeeded`) completed.
     var preparedSessionGeneration: UInt64?
     /// Login and logout can change the user twice in a single configured session.
-    var identityGeneration: UInt64 = 0
+    var identityGeneration: UInt64 = 0 {
+        didSet {
+            if identityGeneration != oldValue {
+                clearRedemptionRetryKeys()
+            }
+        }
+    }
+    private struct WebRedemptionRetryCacheKey: Hashable, Sendable {
+        let session: UInt64
+        let identity: UInt64
+        let appUserId: String
+        let token: String
+    }
+    private static let maxRedemptionRetryKeys = 64
+    private var redemptionRetryKeys: [WebRedemptionRetryCacheKey: String] = [:]
+    private var redemptionRetryOrder: [WebRedemptionRetryCacheKey] = []
+
+    func redemptionRetryKey(session: UInt64, identity: UInt64, appUserId: String, token: String) -> String? {
+        let key = WebRedemptionRetryCacheKey(session: session, identity: identity, appUserId: appUserId, token: token)
+        if let existing = redemptionRetryKeys[key] {
+            return existing
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return nil
+        }
+        let generated = Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        if redemptionRetryKeys.count >= Self.maxRedemptionRetryKeys,
+           let oldest = redemptionRetryOrder.first {
+            redemptionRetryOrder.removeFirst()
+            redemptionRetryKeys.removeValue(forKey: oldest)
+        }
+        redemptionRetryKeys[key] = generated
+        redemptionRetryOrder.append(key)
+        return generated
+    }
+
+    func clearRedemptionRetryKeys() {
+        redemptionRetryKeys.removeAll()
+        redemptionRetryOrder.removeAll()
+    }
     /// Advances on every intro-offer eligibility invalidation so in-flight reads never publish stale flags.
     var introEligibilityInvalidationGeneration: UInt64 = 0
     /// Advances on every customer mutation so pre-mutation GETs cannot overwrite or return stale state.
