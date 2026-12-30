@@ -1,0 +1,48 @@
+{
+  "activeEntitlementKeys" : [
+    "premium"
+  ],
+  "appUserId" : "app_user_test_123",
+  "entitlements" : {
+    "premium" : {
+      "id" : "premium",
+      "isActive" : true,
+      "ownershipType" : "purchased",
+      "periodType" : "annual",
+      "productID" : "com.app.annual",
+      "store" : "app_store",
+      "willRenew" : true
+    }
+  },
+  "firstSeen" : 721612800,
+  "isComputedOffline" : false,
+  "lastSeen" : 727007400,
+  "nonSubscriptions" : {
+    "com.app.gems_100" : [
+      {
+        "isConsumable" : true,
+        "isRefund" : false,
+        "isSandbox" : false,
+        "productIdentifier" : "com.app.gems_100",
+        "purchaseDate" : 721612800,
+        "store" : "app_store"
+      }
+    ]
+  },
+  "requestDate" : 727007400,
+  "snapshotDate" : 721692800,
+  "subscriptions" : {
+    "com.app.annual" : {
+      "autoRenew" : true,
+      "expiresDate" : 753235200,
+      "isActive" : true,
+      "periodType" : "annual",
+      "productIdentifier" : "com.app.annual",
+      "purchaseDate" : 721612800,
+      "status" : "active",
+      "store" : "app_store",
+      "subscriptionKey" : "com.app.annual"
+    }
+  },
+  "verification" : "notRequested"
+}

@@ -1,0 +1,55 @@
+{
+  "activeEntitlementKeys" : [
+    "premium"
+  ],
+  "appUserId" : "user_roundtrip_001",
+  "entitlements" : {
+    "premium" : {
+      "expirationDate" : 3119990400,
+      "id" : "premium",
+      "isActive" : true,
+      "isSandbox" : false,
+      "originalPurchaseDate" : 721692800,
+      "ownershipType" : "purchased",
+      "periodType" : "annual",
+      "productID" : "com.app.annual",
+      "renewedAt" : 721692800,
+      "store" : "app_store",
+      "subscriptionStatus" : "active",
+      "willRenew" : true
+    }
+  },
+  "firstSeen" : 720489600,
+  "isComputedOffline" : false,
+  "lastSeen" : 721612800,
+  "managementUrl" : "https:\/\/apps.apple.com\/account\/subscriptions",
+  "nonSubscriptions" : {
+    "com.app.gems_100" : [
+      {
+        "isConsumable" : true,
+        "isRefund" : false,
+        "isSandbox" : false,
+        "productIdentifier" : "com.app.gems_100",
+        "purchaseDate" : 721612800,
+        "store" : "app_store"
+      }
+    ]
+  },
+  "requestDate" : 721612800,
+  "snapshotDate" : 721692800,
+  "subscriptions" : {
+    "com.app.annual" : {
+      "autoRenew" : true,
+      "expiresDate" : 3119990400,
+      "isActive" : true,
+      "isSandbox" : false,
+      "periodType" : "annual",
+      "productIdentifier" : "com.app.annual",
+      "purchaseDate" : 721612800,
+      "status" : "active",
+      "store" : "app_store",
+      "subscriptionKey" : "com.app.annual"
+    }
+  },
+  "verification" : "notRequested"
+}

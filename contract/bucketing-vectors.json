@@ -1,0 +1,564 @@
+{
+	"algorithm": "murmurhash3_x86_32",
+	"seed": 0,
+	"inputFormat": "${installId}:${salt}",
+	"encoding": "utf-8",
+	"modulo": 10000,
+	"vectors": [
+		{
+			"id": "uuid-01",
+			"installId": "550e8400-e29b-41d4-a716-446655440000",
+			"salt": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+			"expectedHash": 3129519884,
+			"expectedBucket": 9884,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 5000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 5000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-b"
+		},
+		{
+			"id": "uuid-02",
+			"installId": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+			"salt": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+			"expectedHash": 3505262022,
+			"expectedBucket": 2022,
+			"variants": [
+				{
+					"id": "v-ctrl",
+					"weightBp": 10000,
+					"position": 0
+				}
+			],
+			"expectedVariantId": "v-ctrl"
+		},
+		{
+			"id": "uuid-03",
+			"installId": "123e4567-e89b-12d3-a456-426614174000",
+			"salt": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+			"expectedHash": 1817927000,
+			"expectedBucket": 7000,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 3334,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 3333,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 3333,
+					"position": 2
+				}
+			],
+			"expectedVariantId": "v-c"
+		},
+		{
+			"id": "uuid-04",
+			"installId": "c9bf9e57-1685-4c89-bafb-ff5af830be8a",
+			"salt": "7d444840-9dc0-11d1-b245-5ffdce74fad2",
+			"expectedHash": 4294021662,
+			"expectedBucket": 1662,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 2500,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 2500,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 2500,
+					"position": 2
+				},
+				{
+					"id": "v-d",
+					"weightBp": 2500,
+					"position": 3
+				}
+			],
+			"expectedVariantId": "v-a"
+		},
+		{
+			"id": "uuid-05",
+			"installId": "d9428888-122b-11e1-b85c-61cd3cbb3210",
+			"salt": "00000000-0000-4000-8000-000000000001",
+			"expectedHash": 210260420,
+			"expectedBucket": 420,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 7000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 3000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-a"
+		},
+		{
+			"id": "uuid-06",
+			"installId": "f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
+			"salt": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+			"expectedHash": 4051829971,
+			"expectedBucket": 9971,
+			"variants": [
+				{
+					"id": "v-b",
+					"weightBp": 3000,
+					"position": 1
+				},
+				{
+					"id": "v-a",
+					"weightBp": 7000,
+					"position": 0
+				}
+			],
+			"expectedVariantId": "v-b"
+		},
+		{
+			"id": "tail-mod0",
+			"installId": "user",
+			"salt": "s01",
+			"expectedHash": 952559810,
+			"expectedBucket": 9810,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 5000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 5000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-b"
+		},
+		{
+			"id": "tail-mod1",
+			"installId": "user1",
+			"salt": "s01",
+			"expectedHash": 2648657475,
+			"expectedBucket": 7475,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 3334,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 3333,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 3333,
+					"position": 2
+				}
+			],
+			"expectedVariantId": "v-c"
+		},
+		{
+			"id": "tail-mod2",
+			"installId": "user12",
+			"salt": "s01",
+			"expectedHash": 628724179,
+			"expectedBucket": 4179,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 2500,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 2500,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 2500,
+					"position": 2
+				},
+				{
+					"id": "v-d",
+					"weightBp": 2500,
+					"position": 3
+				}
+			],
+			"expectedVariantId": "v-b"
+		},
+		{
+			"id": "tail-mod3",
+			"installId": "user123",
+			"salt": "s01",
+			"expectedHash": 1116327374,
+			"expectedBucket": 7374,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 6000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 4000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-b"
+		},
+		{
+			"id": "utf8-turkish-lower",
+			"installId": "ğüşiöç",
+			"salt": "salt-tr",
+			"expectedHash": 4058213507,
+			"expectedBucket": 3507,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 5000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 5000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-a"
+		},
+		{
+			"id": "utf8-turkish-full",
+			"installId": "ğüşiöçİĞÜŞÖÇ",
+			"salt": "deneme-şç",
+			"expectedHash": 1676350624,
+			"expectedBucket": 624,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 3334,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 3333,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 3333,
+					"position": 2
+				}
+			],
+			"expectedVariantId": "v-a"
+		},
+		{
+			"id": "utf8-emoji",
+			"installId": "🚀🔥",
+			"salt": "launch-🚀",
+			"expectedHash": 1460758423,
+			"expectedBucket": 8423,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 2500,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 2500,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 2500,
+					"position": 2
+				},
+				{
+					"id": "v-d",
+					"weightBp": 2500,
+					"position": 3
+				}
+			],
+			"expectedVariantId": "v-d"
+		},
+		{
+			"id": "utf8-cjk",
+			"installId": "日本語",
+			"salt": "テスト-東京",
+			"expectedHash": 1557634665,
+			"expectedBucket": 4665,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 4000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 3000,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 2000,
+					"position": 2
+				},
+				{
+					"id": "v-d",
+					"weightBp": 1000,
+					"position": 3
+				}
+			],
+			"expectedVariantId": "v-b"
+		},
+		{
+			"id": "utf8-arabic",
+			"installId": "مرحبا",
+			"salt": "اختبار-1",
+			"expectedHash": 83172696,
+			"expectedBucket": 2696,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 5000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 5000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-a"
+		},
+		{
+			"id": "utf8-mixed",
+			"installId": "ıİ🚀日本語مرحبا",
+			"salt": "café:naïve:🔥",
+			"expectedHash": 2101665987,
+			"expectedBucket": 5987,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 2500,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 2500,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 2500,
+					"position": 2
+				},
+				{
+					"id": "v-d",
+					"weightBp": 2500,
+					"position": 3
+				}
+			],
+			"expectedVariantId": "v-c"
+		},
+		{
+			"id": "edge-single-char",
+			"installId": "a",
+			"salt": "b",
+			"expectedHash": 2722392131,
+			"expectedBucket": 2131,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 5000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 5000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-a"
+		},
+		{
+			"id": "edge-long-128",
+			"installId": "abcdefgh01234567abcdefgh01234567abcdefgh01234567abcdefgh01234567abcdefgh01234567abcdefgh01234567abcdefgh01234567abcdefgh01234567",
+			"salt": "ZYXWVUTS98765432ZYXWVUTS98765432ZYXWVUTS98765432ZYXWVUTS98765432ZYXWVUTS98765432ZYXWVUTS98765432ZYXWVUTS98765432ZYXWVUTS98765432",
+			"expectedHash": 1485858186,
+			"expectedBucket": 8186,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 3334,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 3333,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 3333,
+					"position": 2
+				}
+			],
+			"expectedVariantId": "v-c"
+		},
+		{
+			"id": "edge-case-upper",
+			"installId": "Case-Sensitive-User-42",
+			"salt": "Salt-Case-V1",
+			"expectedHash": 2927288062,
+			"expectedBucket": 8062,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 9000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 1000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-a"
+		},
+		{
+			"id": "edge-case-lower",
+			"installId": "case-sensitive-user-42",
+			"salt": "Salt-Case-V1",
+			"expectedHash": 3506849838,
+			"expectedBucket": 9838,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 9000,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 1000,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-b"
+		},
+		{
+			"id": "edge-colon-in-input",
+			"installId": "ios:device:abc:123",
+			"salt": "placement:paywall:v2",
+			"expectedHash": 2036355104,
+			"expectedBucket": 5104,
+			"variants": [
+				{
+					"id": "v-a",
+					"weightBp": 2500,
+					"position": 0
+				},
+				{
+					"id": "v-b",
+					"weightBp": 2500,
+					"position": 1
+				},
+				{
+					"id": "v-c",
+					"weightBp": 2500,
+					"position": 2
+				},
+				{
+					"id": "v-d",
+					"weightBp": 2500,
+					"position": 3
+				}
+			],
+			"expectedVariantId": "v-c"
+		},
+		{
+			"id": "edge-1bp-hit",
+			"installId": "edge-bp-5121",
+			"salt": "bp-salt",
+			"expectedHash": 3174800000,
+			"expectedBucket": 0,
+			"variants": [
+				{
+					"id": "v-rare",
+					"weightBp": 1,
+					"position": 0
+				},
+				{
+					"id": "v-rest",
+					"weightBp": 9999,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-rare"
+		},
+		{
+			"id": "edge-1bp-miss",
+			"installId": "edge-bp-5433",
+			"salt": "bp-salt",
+			"expectedHash": 4202230001,
+			"expectedBucket": 1,
+			"variants": [
+				{
+					"id": "v-rare",
+					"weightBp": 1,
+					"position": 0
+				},
+				{
+					"id": "v-rest",
+					"weightBp": 9999,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-rest"
+		},
+		{
+			"id": "edge-9999bp-tail",
+			"installId": "edge-bp-32774",
+			"salt": "bp-salt",
+			"expectedHash": 2738269999,
+			"expectedBucket": 9999,
+			"variants": [
+				{
+					"id": "v-main",
+					"weightBp": 9999,
+					"position": 0
+				},
+				{
+					"id": "v-tail",
+					"weightBp": 1,
+					"position": 1
+				}
+			],
+			"expectedVariantId": "v-tail"
+		}
+	]
+}

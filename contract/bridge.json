@@ -1,0 +1,137 @@
+{
+  "contract_version": 1,
+  "ui_bridge": {
+    "version": 1,
+    "capabilities": [
+      "modal_presentation",
+      "preview_presentation",
+      "preload_placement",
+      "custom_actions",
+      "permission_requests",
+      "external_url_handler",
+      "offline_fallbacks",
+      "screen_events"
+    ],
+    "methods": [
+      "get_ui_bridge_info",
+      "check_ui_capabilities",
+      "configure_ui",
+      "preload_placement",
+      "present_placement",
+      "present_preview",
+      "dismiss_screen",
+      "register_screen_action",
+      "unregister_screen_action",
+      "complete_screen_action",
+      "set_permission_handler_enabled",
+      "complete_permission_request",
+      "set_url_opener_enabled",
+      "complete_url_open",
+      "recover_presentation"
+    ],
+    "events": [
+      "screen_event",
+      "screen_action_requested",
+      "screen_permission_requested",
+      "screen_url_open_requested"
+    ],
+    "error_codes": {
+      "encoding_failed": 1001,
+      "decoding_failed": 1002,
+      "unknown_method": 1003,
+      "missing_context": 1004,
+      "missing_activity": 1005,
+      "screen_not_configured": 3001,
+      "screen_timeout": 3002,
+      "screen_skipped": 3003,
+      "screen_already_presented": 3004,
+      "screen_no_presenter": 3005,
+      "screen_failed": 3006,
+      "unsupported_capability": 3007,
+      "process_lost": 3008
+    },
+    "semantics": {
+      "check_ui_capabilities_returns_supported_flag": true,
+      "required_capabilities_error_code": 3007,
+      "action_id_optional_on_complete": true,
+      "timeout_ms_range": [1, 3600000],
+      "animated_hint": "honored_on_ios_optional_on_android",
+      "restore_cancelled_platforms": ["ios"]
+    }
+  },
+  "calls": [
+    {
+      "method": "set_email",
+      "payload": {
+        "email": null
+      }
+    },
+    {
+      "method": "set_display_name",
+      "payload": {
+        "display_name": null
+      }
+    },
+    {
+      "method": "set_phone_number",
+      "payload": {
+        "phone_number": null
+      }
+    },
+    {
+      "method": "set_integration_consent",
+      "payload": {
+        "purpose": "attribution",
+        "decision": "granted"
+      }
+    },
+    {
+      "method": "set_integration_identifier",
+      "payload": {
+        "identifier": "appsflyer_id",
+        "value": "af123"
+      }
+    },
+    {
+      "method": "set_integration_identifiers",
+      "payload": {
+        "identifiers": {
+          "appsflyer_id": "af123"
+        }
+      }
+    },
+    {
+      "method": "clear_integration_identifier",
+      "payload": {
+        "identifier": "appsflyer_id"
+      }
+    },
+    {
+      "method": "collect_device_identifiers",
+      "payload": {}
+    }
+  ],
+  "errors": [
+    {
+      "method": "unknown_fixture_method",
+      "payload": {},
+      "code": 1003
+    },
+    {
+      "method": "set_integration_identifier",
+      "payload": {
+        "identifier": "gps_adid",
+        "value": "123e4567-e89b-12d3-a456-426614174000"
+      },
+      "code": 1002
+    },
+    {
+      "method": "set_integration_identifier",
+      "payload": {
+        "identifier": "meta_external_id",
+        "value": "srv_123"
+      },
+      "code": 1002
+    }
+  ]
+}
