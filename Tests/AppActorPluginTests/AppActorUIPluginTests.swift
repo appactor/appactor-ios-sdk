@@ -261,28 +261,7 @@ final class AppActorUIPluginTests: XCTestCase {
         XCTAssertEqual(nextResult, .failed(message: "boom"))
     }
 
-    func testPermissionCompatNoOpsAndURLOpenerSingleCompletionAndDisableCancellation() async throws {
-        let permEnableRaw = await AppActorUIPlugin.shared.execute(
-            method: "set_permission_handler_enabled",
-            withJson: #"{"enabled":true}"#
-        )
-        XCTAssertEqual(try decodeObject(permEnableRaw)["success"] as? Bool, true)
-        let permCompleteRaw = await AppActorUIPlugin.shared.execute(
-            method: "complete_permission_request",
-            withJson: #"{"call_id":"call_compat","status":"granted"}"#
-        )
-        XCTAssertEqual((try decodeObject(permCompleteRaw)["success"] as? [String: Any])?["accepted"] as? Bool, false)
-        let permInvalidRaw = await AppActorUIPlugin.shared.execute(
-            method: "complete_permission_request",
-            withJson: #"{"call_id":"call_compat","status":"bogus"}"#
-        )
-        XCTAssertEqual((try decodeObject(permInvalidRaw)["error"] as? [String: Any])?["code"] as? Int, 1002)
-        let permDisableRaw = await AppActorUIPlugin.shared.execute(
-            method: "set_permission_handler_enabled",
-            withJson: #"{"enabled":false}"#
-        )
-        XCTAssertEqual(try decodeObject(permDisableRaw)["success"] as? Bool, true)
-
+    func testURLOpenerSingleCompletionAndDisableCancellation() async throws {
         _ = await AppActorUIPlugin.shared.execute(
             method: "set_url_opener_enabled",
             withJson: #"{"enabled":true}"#
@@ -580,7 +559,6 @@ final class AppActorUIPluginTests: XCTestCase {
             ("recover_presentation", #"{"presentation_id":"   "}"#),
             ("complete_screen_action", #"{"call_id":"   ","status":"completed"}"#),
             ("complete_screen_action", #"{"call_id":"call_1","action_id":"   ","status":"completed"}"#),
-            ("complete_permission_request", #"{"call_id":"   ","status":"granted"}"#),
             ("complete_url_open", #"{"call_id":"   ","opened":true}"#),
         ]
         for (method, payload) in blankChecks {

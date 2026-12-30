@@ -102,12 +102,6 @@ final class UIPluginRouter: Sendable {
         case "complete_screen_action":
             return handleCompleteScreenAction(jsonData: jsonData)
 
-        case "set_permission_handler_enabled":
-            return handleSetPermissionHandlerEnabled(jsonData: jsonData, emitter: emitter)
-
-        case "complete_permission_request":
-            return handleCompletePermissionRequest(jsonData: jsonData)
-
         case "set_url_opener_enabled":
             return handleSetURLOpenerEnabled(jsonData: jsonData, emitter: emitter)
 
@@ -452,28 +446,6 @@ final class UIPluginRouter: Sendable {
             result: result
         )
         return .encoding(AcceptedResponse(accepted: accepted))
-    }
-
-    @MainActor
-    private func handleSetPermissionHandlerEnabled(jsonData: Data, emitter: AppActorUIPlugin) -> UIPluginResult {
-        guard decode(ToggleEnabledRequest.self, from: jsonData) != nil else {
-            return decodeFailure(for: "set_permission_handler_enabled", detail: "Expected {\"enabled\": Bool}")
-        }
-        _ = emitter
-        return .successTrue
-    }
-
-    private func handleCompletePermissionRequest(jsonData: Data) -> UIPluginResult {
-        let request: CompletePermissionRequest
-        do {
-            request = try UIPluginCoder.decoder.decode(CompletePermissionRequest.self, from: jsonData)
-        } catch {
-            return decodeFailure(for: "complete_permission_request", error: error)
-        }
-        guard !request.callId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return decodeFailure(for: "complete_permission_request", detail: "call_id must not be empty")
-        }
-        return .encoding(AcceptedResponse(accepted: false))
     }
 
     @MainActor

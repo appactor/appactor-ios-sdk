@@ -137,7 +137,6 @@ extension ScreenPresentationSession {
         if previousScreenId != nextScreenId || result.dismissedFlow {
             advanceScreenGeneration()
             autoNavigateController.cancel()
-            cancelOnAppearTask()
             cancelPendingCustomActions()
         }
 
@@ -166,7 +165,6 @@ extension ScreenPresentationSession {
                 _ = reconcileSelectedPackage(for: nextScreen)
                 syncActiveChoiceGroupStateVars(for: nextScreen)
                 startAutoNavigateIfNeeded(for: nextScreen)
-                startOnAppearIfNeeded(for: nextScreen)
             }
         }
         return result
@@ -197,61 +195,11 @@ extension ScreenPresentationSession {
     func syncAutoNavigateLifecycle() {
         if isDismissed {
             autoNavigateController.cancel()
-            cancelOnAppearTask()
         } else if shouldPauseAutoNavigate {
             autoNavigateController.pause()
-            cancelOnAppearTask()
         } else if autoNavigateController.isActive && !isStoreActionInFlight {
             autoNavigateController.resume()
         }
-    }
-
-    func startOnAppearIfNeeded(for screen: ResolvedScreen?) {
-        guard let screen,
-              let onAppear = screen.onAppear,
-              canCommitVisibleImpression,
-              !firedOnAppearScreenIds.contains(screen.id) else {
-            return
-        }
-        if onAppearTaskScreenId == screen.id && onAppearTask != nil {
-            return
-        }
-        cancelOnAppearTask()
-        let originatingGeneration = screenGeneration
-        let screenId = screen.id
-        let delayMs = onAppear.delayMs
-        let action = onAppear.action
-        let sleepFn = onAppearSleepMs
-        onAppearTaskScreenId = screenId
-        onAppearTask = Task { @MainActor [weak self] in
-            if delayMs > 0 {
-                let roundedMs = UInt64(min(delayMs.rounded(.up), Double(UInt64.max / 1_000_000)))
-                do {
-                    try await sleepFn(roundedMs)
-                } catch {
-                    return
-                }
-            }
-            guard !Task.isCancelled,
-                  let self,
-                  !self.isDismissed,
-                  self.canCommitVisibleImpression,
-                  self.screenGeneration == originatingGeneration,
-                  self.activeScreen?.id == screenId,
-                  !self.firedOnAppearScreenIds.contains(screenId) else {
-                return
-            }
-            self.onAppearTask = nil
-            self.onAppearTaskScreenId = nil
-            self.markOnAppearFired(for: screenId)
-            await self.dispatchAction(.object(action), sourceNodeId: "onAppear:\(screenId)")
-        }
-    }
-
-    func cancelOnAppearTask() {
-        onAppearTask?.cancel()
-        onAppearTask = nil
-        onAppearTaskScreenId = nil
     }
 
     private func resolveRouteTarget(
