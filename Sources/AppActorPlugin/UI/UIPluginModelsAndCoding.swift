@@ -11,7 +11,6 @@ enum UIPluginContract {
         "preview_presentation",
         "preload_placement",
         "custom_actions",
-        "permission_requests",
         "external_url_handler",
         "offline_fallbacks",
         "screen_events",
@@ -30,8 +29,6 @@ enum UIPluginContract {
         "register_screen_action",
         "unregister_screen_action",
         "complete_screen_action",
-        "set_permission_handler_enabled",
-        "complete_permission_request",
         "set_url_opener_enabled",
         "complete_url_open",
         "recover_presentation",
@@ -40,7 +37,6 @@ enum UIPluginContract {
     static let events: [String] = [
         "screen_event",
         "screen_action_requested",
-        "screen_permission_requested",
         "screen_url_open_requested",
     ]
 
@@ -585,24 +581,6 @@ struct ToggleEnabledRequest: Decodable {
     let enabled: Bool
 }
 
-enum CompletePermissionStatus: String, Decodable {
-    case granted
-    case denied
-    case cancelled
-    case restricted
-    case unavailable
-}
-
-struct CompletePermissionRequest: Decodable {
-    let callId: String
-    let status: CompletePermissionStatus
-
-    enum CodingKeys: String, CodingKey {
-        case callId = "call_id"
-        case status
-    }
-}
-
 struct CompleteURLOpenRequest: Decodable {
     let callId: String
     let opened: Bool
@@ -901,29 +879,6 @@ struct ScreenActionRequestedEvent: Encodable {
             try container.encode(payload, forKey: .payload)
         } else {
             try container.encodeNil(forKey: .payload)
-        }
-    }
-}
-
-struct ScreenPermissionRequestedEvent: Encodable {
-    let callId: String
-    let permission: String
-    let screenId: String?
-
-    enum CodingKeys: String, CodingKey {
-        case callId = "call_id"
-        case permission
-        case screenId = "screen_id"
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(callId, forKey: .callId)
-        try container.encode(permission, forKey: .permission)
-        if let screenId {
-            try container.encode(screenId, forKey: .screenId)
-        } else {
-            try container.encodeNil(forKey: .screenId)
         }
     }
 }

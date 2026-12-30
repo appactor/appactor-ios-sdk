@@ -141,25 +141,6 @@ final class DefaultScreenActionRouter: ScreenActionRouting {
                 session: session,
                 originatingGeneration: originatingGeneration
             )
-        case "requestPermission":
-            // Runtime permission adapter removed; keep forward-compatible no-op that honors post-action navigation.
-            if let sourceNodeId, session.inFlightNodeIds.contains(sourceNodeId) {
-                break
-            }
-            let originatingGeneration = session.screenGeneration
-            await performPostActionNavigation(
-                actionDict: actionDict,
-                session: session,
-                originatingGeneration: originatingGeneration
-            )
-        case "requestReview":
-            let originatingGeneration = session.screenGeneration
-            await requestReviewIfAvailable(session: session)
-            await performPostActionNavigation(
-                actionDict: actionDict,
-                session: session,
-                originatingGeneration: originatingGeneration
-            )
         case "haptic":
             ScreenHaptics.trigger(actionDict["haptic"]?.stringValue ?? actionDict["style"]?.stringValue)
         case "redeemOfferCode":
@@ -237,17 +218,6 @@ final class DefaultScreenActionRouter: ScreenActionRouting {
             navDict["flow"] = .string(targetFlow)
         }
         _ = await session.performNavigationAction(navDict, gatesAlreadyValidated: true)
-    }
-
-    private func requestReviewIfAvailable(session: ScreenPresentationSession) async {
-        if let reviewRequester = session.reviewRequester {
-            await reviewRequester()
-            return
-        }
-        #if os(iOS) && canImport(UIKit)
-        guard let scene = activeWindowScene() else { return }
-        AppStore.requestReview(in: scene)
-        #endif
     }
 
     private func presentOfferCodeSheetIfAvailable() async -> Bool {
