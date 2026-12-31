@@ -53,6 +53,38 @@ final class ScreenMediaAndTextTests: XCTestCase {
 
     // MARK: - 2. Text Segments, StoreWords, Fallback, RichText Spans & TimelineItem.drawnFor
 
+    func testMonthlySavingsCompareOnlyMatchingCurrencies() {
+        func package(_ code: String, _ price: Double) -> ScreenPackageSummary {
+            ScreenPackageSummary(id: code, name: code, priceString: "10", priceAmount: price,
+                                 currencyCode: code, periodUnit: .month, periodCount: 1)
+        }
+        let target = package("usd", 10)
+        let rates = ScreenPackageSummary.dearestPerMonth(in: [
+            target, package("USD", 20), package("JPY", 3000), package(" ", 50),
+            package("USD", .infinity), package("EUR", -1)
+        ])
+        XCTAssertEqual(rates, ["USD": 20, "JPY": 3000])
+        let vars = target.resolvedVariables(storeWords: nil, language: "en-US", dearestPerMonth: rates[target.currencyCode])
+        XCTAssertEqual(vars["discount"], "50%")
+        XCTAssertEqual(vars["comparePrice"], "$20.00")
+    }
+
+    func testPriceUsesStorefrontSymbolThenScreenLocaleAndNeverInventsMissingCurrency() {
+        func variables(_ code: String, _ price: String, _ language: String) -> [String: String] {
+            ScreenPackageSummary(id: "m", name: "Month", priceString: price, priceAmount: 10,
+                                 currencyCode: code, periodUnit: .month, periodCount: 1)
+                .resolvedVariables(storeWords: nil, language: language)
+        }
+        let unknown = variables("", "10", "en-US")
+        XCTAssertNil(unknown["currencySymbol"])
+        XCTAssertNil(unknown["pricePerMonth"])
+        let storefront = variables("USD", "10,00 US$", "en-US")
+        XCTAssertEqual(storefront["currencySymbol"], "US$")
+        XCTAssertEqual(storefront["pricePerMonth"], "US$10.00")
+        XCTAssertEqual(variables("CAD", "10", "en-CA")["currencySymbol"], "$")
+        XCTAssertEqual(variables("CAD", "10", "en-US")["currencySymbol"], "CA$")
+    }
+
     func testTextSegmentsStoreWordsFallbackAndTurkishCase() {
         let turkishWords = StoreWords(
             date: ["{day} Ocak", "{day} Şubat", "{day} Mart", "{day} Nisan", "{day} Mayıs", "{day} Haziran",
@@ -94,7 +126,7 @@ final class ScreenMediaAndTextTests: XCTestCase {
             )
         ]
 
-        let dearest = ScreenPackageSummary.dearestPerMonth(in: packages)
+        let dearest = ScreenPackageSummary.dearestPerMonth(in: packages)["TRY"]
         let today = DateComponents(year: 2026, month: 1, day: 31)
         let vars = packages[0].resolvedVariables(
             storeWords: turkishWords,
@@ -369,6 +401,46 @@ final class ScreenMediaAndTextTests: XCTestCase {
     }
 
     // MARK: - 4. Video Reduce Motion, Playback Pause & Non-Looping Completion Policy
+
+    func testOnlyEligibleVideoContentCanCreatePlayers() {
+        func creates(active: Bool, screen: Bool) -> Bool {
+            ScreenVideoPolicy.shouldCreatePlayer(
+                source: "https://example.org/video.mp4", reduceMotion: false, isMounted: true,
+                isContentActive: active, isActiveScreen: screen, hasFailed: false
+            )
+        }
+        XCTAssertFalse(creates(active: false, screen: true))
+        XCTAssertFalse(creates(active: true, screen: false))
+        XCTAssertTrue(creates(active: true, screen: true))
+        XCTAssertEqual((0..<6).filter { ScreenCarouselMath.isNeighbor($0, of: 2, count: 6, loop: false) }, [1, 3])
+        XCTAssertEqual((0..<6).filter { ScreenCarouselMath.isNeighbor($0, of: 0, count: 6, loop: true) }, [1, 5])
+    }
+
+    func testVideoAudioSessionRestoresOnlyItsOwnChangeAfterLastPlayer() {
+        let solo = ScreenVideoPolicy.soloAmbientCategoryRawValue
+        let ambient = ScreenVideoPolicy.ambientCategoryRawValue
+        var category = solo
+        var writes: [String] = []
+        let session = ScreenVideoAudioSession(category: { category }, setCategory: {
+            category = $0
+            writes.append($0)
+        })
+        session.acquire()
+        session.acquire()
+        session.release()
+        XCTAssertEqual(writes, [ambient])
+        session.release()
+        XCTAssertEqual(writes, [ambient, solo])
+
+        session.acquire()
+        category = "hostPlayback"
+        session.release()
+        XCTAssertEqual(category, "hostPlayback")
+        category = ambient
+        session.acquire()
+        session.release()
+        XCTAssertEqual(writes, [ambient, solo, ambient])
+    }
 
     func testVideoPolicySuppressesPlaybackUnderReduceMotion() {
         let validURL = "https://cdn.example.com/hero.mp4"

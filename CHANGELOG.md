@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.17
+
+- Limited video players to active content and nearby pages, restored audio sessions, and disabled external video playback.
+- Reduced screen decoding work on the main thread, fixed currency comparisons and regional language fallback, and expanded VoiceOver translations.
+
 ## 0.1.14
 
 ### Changed

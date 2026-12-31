@@ -105,27 +105,18 @@ extension ScreenNode: Codable {
     ]
 
     public init(from decoder: Decoder) throws {
-        let single = try decoder.singleValueContainer()
-        let raw = try single.decode([String: JSONValue].self)
+        try self.init(json: JSONValue(from: decoder))
+    }
 
-        guard let type = raw["type"]?.stringValue, !type.isEmpty else {
-            throw DecodingError.dataCorruptedError(
-                in: single,
-                debugDescription: "ScreenNode missing required string field 'type'"
-            )
+    init(json: JSONValue) throws {
+        guard let raw = json.objectValue, let type = raw["type"]?.stringValue, !type.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "ScreenNode missing required string field 'type'"))
         }
 
         self.type = type
         self.id = raw["id"]?.stringValue
         self.part = raw["part"]?.stringValue
-
-        let jsonDecoder = JSONDecoder()
-        if let motionValue = raw["motion"], motionValue != .null {
-            let data = try JSONEncoder().encode(motionValue)
-            self.motion = try jsonDecoder.decode(ResolvedMotionConfig.self, from: data)
-        } else {
-            self.motion = nil
-        }
+        self.motion = try raw.optional("motion", \.objectValue).map(ResolvedMotionConfig.init(json:))
 
         if let shimmerValue = raw["shimmer"], shimmerValue != .null {
             switch shimmerValue {
@@ -149,27 +140,12 @@ extension ScreenNode: Codable {
             self.shimmer = nil
         }
 
-        if type == "Sequence" {
-            let data = try JSONEncoder().encode(raw)
-            self.sequence = try jsonDecoder.decode(CompiledSequence.self, from: data)
-        } else {
-            self.sequence = nil
-        }
-
-        if let childrenValue = raw["children"], childrenValue != .null {
-            if case .array(let items) = childrenValue {
-                let data = try JSONEncoder().encode(items)
-                self.children = try jsonDecoder.decode([ScreenNode].self, from: data)
-            } else {
-                self.children = nil
-            }
-        } else {
-            self.children = nil
-        }
-
-        if let childValue = raw["child"], childValue != .null {
-            let data = try JSONEncoder().encode(childValue)
-            self.child = BoxedScreenNode(try jsonDecoder.decode(ScreenNode.self, from: data))
+        let items = type == "Sequence" ? try raw.optional("children", \.arrayValue) : raw["children"]?.arrayValue
+        let children = try items?.map(ScreenNode.init(json:))
+        self.children = children
+        self.sequence = type == "Sequence" ? try CompiledSequence(json: raw, children: children ?? []) : nil
+        if let child = raw["child"], child != .null {
+            self.child = BoxedScreenNode(try ScreenNode(json: child))
         } else {
             self.child = nil
         }
@@ -210,6 +186,114 @@ extension ScreenNode: Codable {
     }
 }
 
+// Keep embedded Match branches and decoded nodes on the same in-memory path.
+private typealias NodeFields = [String: JSONValue]
+
+private extension Dictionary where Key == String, Value == JSONValue {
+    func required<T>(_ key: String, _ path: KeyPath<JSONValue, T?>) throws -> T {
+        guard let value = self[key]?[keyPath: path] else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid node field '\(key)'"))
+        }
+        return value
+    }
+
+    func optional<T>(_ key: String, _ path: KeyPath<JSONValue, T?>) throws -> T? {
+        guard let value = self[key], value != .null else { return nil }
+        return try required(key, path)
+    }
+
+    func curve() throws -> MotionCurveName {
+        guard let curve = MotionCurveName(rawValue: try required("curve", \.stringValue)) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid motion curve"))
+        }
+        return curve
+    }
+}
+
+private extension ResolvedMotionConfig {
+    init(json: NodeFields) throws {
+        let enter = try json.optional("enter", \.objectValue).map { fields in
+            try ResolvedEnterMotion(
+                preset: EnterMotionPreset(rawValue: fields.required("preset", \.stringValue)),
+                durationMs: fields.required("durationMs", \.intValue),
+                delayMs: fields.required("delayMs", \.intValue),
+                curve: fields.curve()
+            )
+        }
+        let ambient = try json.optional("ambient", \.objectValue).map { fields in
+            try ResolvedAmbientMotion(
+                preset: AmbientMotionPreset(rawValue: fields.required("preset", \.stringValue)),
+                periodMs: fields.required("periodMs", \.intValue)
+            )
+        }
+        self.init(enter: enter, ambient: ambient)
+    }
+}
+
+private extension SequenceMotionValue {
+    init(json: JSONValue?) throws {
+        if json == .null {
+            self = .null
+        } else if let number = json?.doubleValue {
+            self = .number(number)
+        } else if let pair = json?.objectValue {
+            self = try .colorPair(AdaptiveHexPair(light: pair.required("light", \.stringValue),
+                                                 dark: pair.required("dark", \.stringValue)))
+        } else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unsupported Sequence motion value"))
+        }
+    }
+}
+
+private extension CompiledSequence {
+    init(json: NodeFields, children: [ScreenNode]) throws {
+        func object(_ value: JSONValue) throws -> NodeFields {
+            guard let fields = value.objectValue else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Expected Sequence object"))
+            }
+            return fields
+        }
+
+        let parts = try (json.optional("parts", \.arrayValue) ?? []).map { value in
+            let part = try object(value)
+            return try CompiledSequencePart(
+                index: part.required("index", \.intValue), name: part.required("name", \.stringValue),
+                tag: part.required("tag", \.stringValue),
+                initial: part.required("initial", \.objectValue).mapValues { try SequenceMotionValue(json: $0) }
+            )
+        }
+        let phases = try (json.optional("phases", \.arrayValue) ?? []).map { value in
+            let phase = try object(value)
+            let tracks = try phase.required("tracks", \.arrayValue).map { value in
+                let track = try object(value)
+                return try CompiledSequenceTrack(
+                    partIndex: track.required("partIndex", \.intValue), property: track.required("property", \.stringValue),
+                    from: SequenceMotionValue(json: track["from"]), to: SequenceMotionValue(json: track["to"]),
+                    startMs: track.required("startMs", \.doubleValue), endMs: track.required("endMs", \.doubleValue),
+                    curve: track.curve()
+                )
+            }
+            return try CompiledSequencePhase(
+                index: phase.required("index", \.intValue), name: phase.required("name", \.stringValue),
+                startMs: phase.required("startMs", \.doubleValue), moveEndMs: phase.required("moveEndMs", \.doubleValue),
+                endMs: phase.required("endMs", \.doubleValue), durationMs: phase.required("durationMs", \.doubleValue),
+                holdMs: phase.required("holdMs", \.doubleValue), curve: phase.curve(), tracks: tracks
+            )
+        }
+        try self.init(
+            viewWidth: json.optional("viewWidth", \.doubleValue) ?? 0,
+            viewHeight: json.optional("viewHeight", \.doubleValue) ?? 0,
+            loop: json.optional("loop", \.boolValue) ?? false,
+            playWhenVisible: json.optional("playWhenVisible", \.boolValue) ?? true,
+            stillPhase: json.optional("stillPhase", \.stringValue),
+            stillSampleMs: json.optional("stillSampleMs", \.doubleValue),
+            totalDurationMs: json.optional("totalDurationMs", \.doubleValue) ?? 0,
+            hasControlledMorph: json.optional("hasControlledMorph", \.boolValue) ?? false,
+            children: children, parts: parts, phases: phases
+        )
+    }
+}
+
 /// Typed `ScreenHeader` section wrapper preserving unknown properties.
 public struct ScreenHeaderSection: Sendable, Equatable {
     public let type: String
@@ -244,15 +328,13 @@ extension ScreenHeaderSection: Codable {
         self.visible = raw["visible"]?.boolValue
         self.title = raw["title"]
 
-        let jsonEncoder = JSONEncoder()
-        let jsonDecoder = JSONDecoder()
         if let leadingVal = raw["leading"], case .object(let dict) = leadingVal, dict["type"]?.stringValue != nil {
-            self.leading = try jsonDecoder.decode(ScreenNode.self, from: jsonEncoder.encode(leadingVal))
+            self.leading = try ScreenNode(json: leadingVal)
         } else {
             self.leading = nil
         }
         if let trailingVal = raw["trailing"], case .object(let dict) = trailingVal, dict["type"]?.stringValue != nil {
-            self.trailing = try jsonDecoder.decode(ScreenNode.self, from: jsonEncoder.encode(trailingVal))
+            self.trailing = try ScreenNode(json: trailingVal)
         } else {
             self.trailing = nil
         }
@@ -310,7 +392,7 @@ extension ScreenBodySection: Codable {
         self.type = raw["type"]?.stringValue ?? "ScreenBody"
         self.scrollable = raw["scrollable"]?.boolValue
         if let childVal = raw["child"], childVal != .null {
-            self.child = try JSONDecoder().decode(ScreenNode.self, from: JSONEncoder().encode(childVal))
+            self.child = try ScreenNode(json: childVal)
         } else {
             self.child = nil
         }
@@ -356,7 +438,7 @@ extension ScreenFooterSection: Codable {
         let raw = try single.decode([String: JSONValue].self)
         self.type = raw["type"]?.stringValue ?? "ScreenFooter"
         if let childVal = raw["child"], childVal != .null {
-            self.child = try JSONDecoder().decode(ScreenNode.self, from: JSONEncoder().encode(childVal))
+            self.child = try ScreenNode(json: childVal)
         } else {
             self.child = nil
         }

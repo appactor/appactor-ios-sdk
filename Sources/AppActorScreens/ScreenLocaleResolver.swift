@@ -133,10 +133,6 @@ public enum ScreenLocaleResolver {
         guard !normalized.isEmpty else { return [] }
 
         let lowered = normalized.lowercased()
-        if let exact = exactLowercaseLookup[lowered] {
-            return [exact]
-        }
-
         let parts = lowered.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
         guard let primary = parts.first else { return [] }
         let rest = Array(parts.dropFirst())
@@ -144,13 +140,9 @@ public enum ScreenLocaleResolver {
         let region = rest.first(where: { $0.count == 2 || ($0.count == 3 && $0.allSatisfy(\.isNumber)) })
 
         if primary == "zh" {
-            if script == "hant" || region == "tw" || region == "hk" || region == "mo" {
-                return ["zh-Hant"]
-            }
-            if script == "hans" || region == "cn" || region == "sg" || rest.isEmpty {
-                return ["zh-Hans"]
-            }
-            return ["zh-Hans"]
+            if script == "hans" { return ["zh-Hans"] }
+            if script == "hant" { return ["zh-Hant"] }
+            return ["tw", "hk", "mo"].contains(region ?? "") ? ["zh-Hant"] : ["zh-Hans"]
         }
 
         if primary == "nb" || primary == "nn" || primary == "no" {
@@ -164,32 +156,19 @@ public enum ScreenLocaleResolver {
             return ["id"]
         }
 
+        let fallback: String
         switch primary {
-        case "en":
-            if let region, let exact = exactLowercaseLookup["en-\(region)"] {
-                return [exact]
-            }
-            return ["en-US"]
+        case "en": fallback = "en-US"
         case "es":
-            if let region, let exact = exactLowercaseLookup["es-\(region)"] {
-                return [exact]
-            }
-            return ["es-ES"]
-        case "fr":
-            if let region, let exact = exactLowercaseLookup["fr-\(region)"] {
-                return [exact]
-            }
-            return ["fr-FR"]
-        case "pt":
-            if let region, let exact = exactLowercaseLookup["pt-\(region)"] {
-                return [exact]
-            }
-            return ["pt-BR"]
-        default:
-            if let exact = exactLowercaseLookup[primary] {
-                return [exact]
-            }
-            return []
+            if region == "419" { return ["es-419", "es-MX", "es-ES"] }
+            fallback = "es-ES"
+        case "fr": fallback = "fr-FR"
+        case "pt": fallback = "pt-BR"
+        default: return exactLowercaseLookup[primary].map { [$0] } ?? []
         }
+        if let region, let exact = exactLowercaseLookup["\(primary)-\(region)"], exact != fallback {
+            return [exact, fallback]
+        }
+        return [fallback]
     }
 }
