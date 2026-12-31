@@ -6,15 +6,14 @@ extension ScreenPresentationSession {
     // MARK: - Actions & Fresh-Price Checkout
 
     static func shouldAutoDismiss(for outcome: ScreenPurchaseOutcome) -> Bool {
-        switch outcome {
+        switch outcome.status {
         case .success, .queued: return true
         case .pending, .cancelled, .failed: return false
         }
     }
 
     static func shouldAutoDismiss(for outcome: ScreenRestoreOutcome) -> Bool {
-        if case .success(let count) = outcome { return count > 0 }
-        return false
+        outcome.status == .success && outcome.activeEntitlementKeys?.isEmpty == false
     }
 
     /// Returns whether a store-action button matches the currently active purchase/restore operation.
@@ -356,14 +355,19 @@ extension ScreenPresentationSession {
         if let packageKey { busyPayload["package"] = .string(packageKey) }
         activeBusyAction = busyPayload
 
+        let displayedTerms = packageKey.flatMap {
+            displayedPackageTermsSnapshot(offeringKey: offeringKey, packageKey: $0)
+        }
         guard let packageKey, !packageKey.isEmpty,
               let package = checkoutClient.resolvePackage(offeringKey, packageKey) else {
-            recordPurchaseOutcome(.failed(packageKey: packageKey, message: "Package '\(packageKey ?? "none")' not found in offering"))
+            recordPurchaseOutcome(.init(
+                status: .failed, packageKey: packageKey, productId: displayedTerms?.storeProductId,
+                message: "Package '\(packageKey ?? "none")' not found in offering"
+            ))
             releaseStoreAction(sourceNodeId: sourceNodeId)
             return
         }
 
-        let displayedTerms = displayedPackageTermsSnapshot(offeringKey: offeringKey, packageKey: packageKey)
         let screenContext = preparedPresentation?.screenContext(packageKey: packageKey)
         let capturedGeneration = screenGeneration
         let capturedSelectedPackage = selectedPackage
@@ -372,7 +376,9 @@ extension ScreenPresentationSession {
         do {
             freshPayload = try await checkoutClient.fetchFreshTerms(package)
         } catch {
-            recordPurchaseOutcome(ScreenCheckoutClient.mapPurchaseError(error, packageKey: packageKey))
+            recordPurchaseOutcome(ScreenCheckoutClient.mapPurchaseError(
+                error, packageKey: packageKey, productId: package.storeProductId ?? package.productId
+            ))
             releaseStoreAction(sourceNodeId: sourceNodeId)
             return
         }
@@ -446,7 +452,9 @@ extension ScreenPresentationSession {
         }
         pendingConfirmedCheckout = nil
         pendingPriceChangeConfirmation = nil
-        recordPurchaseOutcome(.cancelled(packageKey: pending.packageKey))
+        recordPurchaseOutcome(.init(
+            status: .cancelled, packageKey: pending.packageKey, productId: pending.payload.productId
+        ))
         releaseStoreAction(sourceNodeId: pending.sourceNodeId)
     }
 
@@ -460,7 +468,7 @@ extension ScreenPresentationSession {
         let outcome: ScreenRestoreOutcome
         do {
             let info = try await checkoutClient.restorePurchases()
-            outcome = .success(activeEntitlementCount: info.activeEntitlementKeys.count)
+            outcome = .init(status: .success, activeEntitlementKeys: info.activeEntitlementKeys)
         } catch {
             outcome = ScreenCheckoutClient.mapRestoreError(error)
         }
@@ -680,9 +688,9 @@ extension ScreenPresentationSession {
         let outcome: ScreenPurchaseOutcome
         do {
             let result = try await checkoutClient.executePurchase(payload, screenContext)
-            outcome = ScreenCheckoutClient.mapPurchaseResult(result, packageKey: packageKey)
+            outcome = ScreenCheckoutClient.mapPurchaseResult(result, packageKey: packageKey, productId: payload.productId)
         } catch {
-            outcome = ScreenCheckoutClient.mapPurchaseError(error, packageKey: packageKey)
+            outcome = ScreenCheckoutClient.mapPurchaseError(error, packageKey: packageKey, productId: payload.productId)
         }
         let willAutoDismiss = dismissOnPurchase && !isDismissed && Self.shouldAutoDismiss(for: outcome)
         releaseStoreAction(sourceNodeId: sourceNodeId, resumeAutoNavigate: !willAutoDismiss)
@@ -705,7 +713,8 @@ extension ScreenPresentationSession {
 
     private func recordPurchaseOutcome(_ outcome: ScreenPurchaseOutcome) {
         lastPurchaseOutcome = outcome
-        recordLastAction("purchase \(outcome.label)\(outcome.packageKeySuffix)")
+        let suffix = outcome.packageKey.map { " (\($0))" } ?? ""
+        recordLastAction("purchase \(outcome.status.rawValue)\(suffix)")
         onPurchaseOutcome?(outcome)
         if !isDismissed {
             emitEvent(.purchase(outcome))
@@ -714,13 +723,13 @@ extension ScreenPresentationSession {
 
     private func recordRestoreOutcome(_ outcome: ScreenRestoreOutcome) {
         lastRestoreOutcome = outcome
-        switch outcome {
-        case .success(let count):
-            recordLastAction("restore success (\(count))")
+        switch outcome.status {
+        case .success:
+            recordLastAction("restore success (\(outcome.activeEntitlementCount ?? 0))")
         case .cancelled:
             recordLastAction("restore cancelled")
-        case .failed(let message):
-            recordLastAction("restore failed: \(message)")
+        case .failed:
+            recordLastAction("restore failed: \(outcome.message ?? "unknown")")
         }
         onRestoreOutcome?(outcome)
         if !isDismissed {

@@ -36,10 +36,19 @@ final class PublicAPISurfaceTests: XCTestCase {
             case .presented, .dismissed, .offerCodeRedemptionRequested, .manageSubscriptionsRequested:
                 break
             case .purchase(let outcome):
-                _ = outcome.label
-                _ = outcome.isConfirmedSuccess
+                let _: ScreenPurchaseOutcome.Status = outcome.status
+                let _: String? = outcome.packageKey
+                let _: String? = outcome.productId
+                let _: String? = outcome.transactionId
+                let _: [String]? = outcome.activeEntitlementKeys
+                let _: String? = outcome.code
+                let _: String? = outcome.message
             case .restore(let outcome):
-                _ = outcome
+                let _: ScreenRestoreOutcome.Status = outcome.status
+                let _: Int? = outcome.activeEntitlementCount
+                let _: [String]? = outcome.activeEntitlementKeys
+                let _: String? = outcome.code
+                let _: String? = outcome.message
             case .customAction(let name, let payload):
                 _ = (name, payload)
             case .customActionCompleted(let name, let value):
