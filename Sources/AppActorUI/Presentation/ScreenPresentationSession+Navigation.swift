@@ -174,7 +174,7 @@ extension ScreenPresentationSession {
                     switch actionType {
                     case "openSheet": kind = .openSheet
                     case "dismissSheet": kind = .dismissSheet
-                    case "back": kind = .back
+                    case "back": kind = isDismissingSheet ? .dismissSheet : .back
                     default: kind = .forward
                     }
                     await preparedPresentation.recordStepTransition(to: nextScreen.id, kind: kind)

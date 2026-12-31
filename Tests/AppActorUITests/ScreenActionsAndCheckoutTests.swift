@@ -828,6 +828,27 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
     }
 
     @MainActor
+    func testSheetBackResumesOriginalVisitWithoutAnotherView() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        await session.handleNavigationAction(["type": .string("openSheet"), "screen": .string("sheet")])
+        await session.handleNavigationAction(["type": .string("back")])
+        XCTAssertEqual(session.activeScreen?.id, "A")
+
+        // Leaving A again exposes the resumed visit ID in step_completed.
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("C")])
+        let events = await queue.queuedEvents()
+        let views = events.filter { $0.eventType == "step_viewed" }
+        XCTAssertEqual(views.compactMap(\.stepId), ["A", "sheet", "C"])
+        let originalVisitId = try XCTUnwrap(views.first?.visitId)
+        let completions = events.filter { $0.eventType == "step_completed" }
+        XCTAssertEqual(completions.compactMap(\.stepId), ["A", "A"])
+        XCTAssertEqual(completions.last?.visitId, originalVisitId)
+    }
+
+    @MainActor
     func testUnexposedCancellationAndPreviewProduceNoFunnelEvents() async throws {
         let queue = makeOfflineQueue()
         let session = try await makeFunnelSession(queue: queue)
