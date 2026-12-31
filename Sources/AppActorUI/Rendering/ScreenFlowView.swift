@@ -49,39 +49,46 @@ struct ScreenFlowView: View {
     var body: some View {
         let hasUnderlyingScreen = session.underlyingScreen != nil
         let nestedSheetScreen = hasUnderlyingScreen ? session.activeSheetScreen : nil
-        Group {
-            if let rootScreen = session.underlyingScreen ?? session.activeScreen {
-                ScreenSectionScaffoldView(screen: rootScreen, session: session)
-                    .id(rootScreen.id)
-            } else {
-                EmptyView()
-            }
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { session.underlyingScreen != nil && session.activeSheetScreen != nil },
-                set: { isPresented in
-                    if !isPresented && session.underlyingScreen != nil {
-                        Task { @MainActor in
-                            await session.handleInteractiveSheetDismiss()
+        stackContent
+            .sheet(
+                isPresented: Binding(
+                    get: { session.underlyingScreen != nil && session.activeSheetScreen != nil },
+                    set: { isPresented in
+                        if !isPresented && session.underlyingScreen != nil {
+                            Task { @MainActor in
+                                await session.handleInteractiveSheetDismiss()
+                            }
                         }
                     }
+                )
+            ) {
+                if let sheetScreen = nestedSheetScreen {
+                    ScreenSectionScaffoldView(screen: sheetScreen, session: session)
+                        .id(sheetScreen.id)
+                        .interactiveDismissDisabled(session.isStoreActionInFlight)
+                        .environment(\.layoutDirection, session.layoutDirection)
+                        .environment(\.screenReduceMotionOverride, reduceMotionOverride)
+                        .modifier(ScreenPriceChangeAlertModifier(session: session, isActive: true))
+                        #if os(iOS)
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                        #endif
                 }
-            )
-        ) {
-            if let sheetScreen = nestedSheetScreen {
-                ScreenSectionScaffoldView(screen: sheetScreen, session: session)
-                    .id(sheetScreen.id)
-                    .interactiveDismissDisabled(session.isStoreActionInFlight)
-                    .environment(\.layoutDirection, session.layoutDirection)
-                    .environment(\.screenReduceMotionOverride, reduceMotionOverride)
-                    .modifier(ScreenPriceChangeAlertModifier(session: session, isActive: true))
-                    #if os(iOS)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    #endif
             }
+    }
+
+    @ViewBuilder
+    private var stackContent: some View {
+        #if os(iOS)
+        ScreenNavigationHost(session: session)
+            .id(session.id)
+            .ignoresSafeArea(.container)
+        #else
+        if let screen = session.underlyingScreen ?? session.activeScreen {
+            ScreenSectionScaffoldView(screen: screen, session: session)
+                .id(screen.id)
         }
+        #endif
     }
 }
 

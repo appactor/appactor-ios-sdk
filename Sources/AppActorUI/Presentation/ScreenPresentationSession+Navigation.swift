@@ -152,6 +152,10 @@ extension ScreenPresentationSession {
             return result
         }
 
+        if actionType == "navigate", stackMode == "replace" || stackMode == "reset",
+           navigationState.stack != result.state.stack {
+            stackReplacementRevision &+= 1
+        }
         navigationState = result.state
         if let nextScreen = activeScreen {
             if previousScreenId != nextScreen.id {

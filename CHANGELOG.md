@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.19
+
+- Cross-dissolve between iOS flow screens for 0.5 seconds on replace and reset. Push and back use native navigation transitions.
+- Keep sheet presentation separate, respect Reduce Motion and apply the latest navigation state after an in-progress transition.
+
 ## 0.1.18
 
 - Build the iOS telemetry observer in Swift 6 language mode.

@@ -19,6 +19,8 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     let dismissOnPurchase: Bool
 
     @Published var navigationState: NavigationState
+    // A reset from [A, B] to [A] looks identical to a pop if we only compare screen IDs.
+    var stackReplacementRevision: UInt64 = 0
     @Published var selectedPackage: ScreenPackageScope?
     @Published var stateRevision: UInt64 = 0
     @Published var screenGeneration: UInt64 = 0
