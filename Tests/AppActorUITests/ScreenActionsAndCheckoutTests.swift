@@ -681,6 +681,13 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         }
     }
 
+    func testNetworkErrorUsesBridgeCodeForPurchaseAndRestore() {
+        let error = AppActorError.networkError(URLError(.notConnectedToInternet))
+        let purchase = ScreenCheckoutClient.mapPurchaseError(error, packageKey: "annual", productId: "store_sku")
+        XCTAssertEqual(purchase.code, AppActorBridgeError.CODE_NETWORK)
+        XCTAssertEqual(ScreenCheckoutClient.mapRestoreError(error).code, AppActorBridgeError.CODE_NETWORK)
+    }
+
     func testRestoreErrorsDistinguishCancellationsFromFailures() {
         for error in [CancellationError(), StoreKitError.userCancelled] as [Error] {
             XCTAssertEqual(ScreenCheckoutClient.mapRestoreError(error), .init(status: .cancelled))

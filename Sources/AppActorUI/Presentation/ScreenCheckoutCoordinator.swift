@@ -222,7 +222,7 @@ struct ScreenCheckoutClient {
         let sdkError = error as? AppActorError
         return .init(
             status: .failed, packageKey: packageKey, productId: productId,
-            code: sdkError?.code, message: sdkError?.message ?? error.localizedDescription
+            code: sdkError.map(checkoutErrorCode), message: sdkError?.message ?? error.localizedDescription
         )
     }
 
@@ -231,7 +231,17 @@ struct ScreenCheckoutClient {
             return .init(status: .cancelled)
         }
         let sdkError = error as? AppActorError
-        return .init(status: .failed, code: sdkError?.code, message: sdkError?.message ?? error.localizedDescription)
+        return .init(
+            status: .failed, code: sdkError.map(checkoutErrorCode),
+            message: sdkError?.message ?? error.localizedDescription
+        )
+    }
+
+    private nonisolated static func checkoutErrorCode(_ error: AppActorError) -> String {
+        if let code = error.code, !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return code
+        }
+        return AppActorBridgeError(from: error).code
     }
 
     private nonisolated static func isCancellation(_ error: Error) -> Bool {
