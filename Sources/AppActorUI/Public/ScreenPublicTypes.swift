@@ -107,6 +107,8 @@ public struct ScreenRestoreOutcome: Sendable, Equatable {
 public enum ScreenEvent: Sendable, Equatable {
     /// The screen became visible in a window.
     case presented
+    /// Named answers collected during this presentation. Delivered locally and excluded from telemetry.
+    case answersCollected([String: AppActorAttributeValue])
     /// The screen finished dismissing or was cancelled before appearing.
     case dismissed
     /// A screen-initiated purchase reached a terminal outcome.
@@ -136,6 +138,8 @@ public struct ScreenActionContext: Sendable, Equatable {
     public let screenId: String
     /// Action parameters excluding routing metadata.
     public let params: [String: AppActorAttributeValue]
+    /// Named input values collected so far, separate from action parameters and telemetry.
+    public let answers: [String: AppActorAttributeValue]
 
     /// The raw payload string declared on the control, before any JSON decoding.
     public var payload: String? {
@@ -147,11 +151,13 @@ public struct ScreenActionContext: Sendable, Equatable {
     public init(
         name: String,
         screenId: String,
-        params: [String: AppActorAttributeValue] = [:]
+        params: [String: AppActorAttributeValue] = [:],
+        answers: [String: AppActorAttributeValue] = [:]
     ) {
         self.name = name
         self.screenId = screenId
         self.params = params
+        self.answers = answers
     }
 }
 

@@ -474,9 +474,10 @@ extension ScreenPresentationSession {
             outcome = ScreenCheckoutClient.mapRestoreError(error)
         }
         let willAutoDismiss = dismissOnPurchase && !isDismissed && Self.shouldAutoDismiss(for: outcome)
-        releaseStoreAction(sourceNodeId: sourceNodeId, resumeAutoNavigate: !willAutoDismiss)
         recordRestoreOutcome(outcome)
+        releaseStoreAction(sourceNodeId: sourceNodeId, resumeAutoNavigate: !willAutoDismiss)
         if willAutoDismiss {
+            emitAnswersIfNeeded()
             await dismiss()
         } else if !isDismissed,
                   offeringsProvider?()?.needsIntroOfferEligibilityRefresh == true,
@@ -515,7 +516,8 @@ extension ScreenPresentationSession {
         let publicContext = ScreenActionContext(
             name: name,
             screenId: screenId,
-            params: params.attributeDictionary
+            params: params.attributeDictionary,
+            answers: collectedAnswers
         )
         pendingCustomActions[callId] = PendingCustomAction(
             presentationId: id,
@@ -694,15 +696,17 @@ extension ScreenPresentationSession {
             outcome = ScreenCheckoutClient.mapPurchaseError(error, packageKey: packageKey, productId: payload.productId)
         }
         let willAutoDismiss = dismissOnPurchase && !isDismissed && Self.shouldAutoDismiss(for: outcome)
-        releaseStoreAction(sourceNodeId: sourceNodeId, resumeAutoNavigate: !willAutoDismiss)
         recordPurchaseOutcome(outcome)
+        releaseStoreAction(sourceNodeId: sourceNodeId, resumeAutoNavigate: !willAutoDismiss)
         if willAutoDismiss {
+            emitAnswersIfNeeded()
             await dismiss()
         }
     }
 
     private func releaseStoreAction(sourceNodeId: String?, resumeAutoNavigate: Bool = true) {
         isStoreActionInFlight = false
+        releaseCallbacksIfFinished()
         activeBusyAction = nil
         if let sourceNodeId {
             inFlightNodeIds.remove(sourceNodeId)
@@ -720,9 +724,7 @@ extension ScreenPresentationSession {
         let suffix = outcome.packageKey.map { " (\($0))" } ?? ""
         recordLastAction("purchase \(outcome.status.rawValue)\(suffix)")
         onPurchaseOutcome?(outcome)
-        if !isDismissed {
-            emitEvent(.purchase(outcome))
-        }
+        emitEvent(.purchase(outcome))
     }
 
     private func recordRestoreOutcome(_ outcome: ScreenRestoreOutcome) {
@@ -739,9 +741,7 @@ extension ScreenPresentationSession {
             recordLastAction("restore failed: \(outcome.message ?? "unknown")")
         }
         onRestoreOutcome?(outcome)
-        if !isDismissed {
-            emitEvent(.restore(outcome))
-        }
+        emitEvent(.restore(outcome))
     }
 
     func advanceScreenGeneration() {
@@ -890,6 +890,19 @@ extension ScreenPresentationSession {
         }
 
         return current
+    }
+
+    var collectedAnswers: [String: AppActorAttributeValue] {
+        storedAnswerSnapshot(includesKeys: []).compactMapValues { value in
+            switch value {
+            case .string(let text) where text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                return nil
+            case .array(let values) where values.isEmpty:
+                return nil
+            default:
+                return value.attributeValue
+            }
+        }
     }
 
     private func storedAnswerSnapshot(includesKeys: Set<String>) -> [String: JSONValue] {

@@ -25,6 +25,43 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
     // MARK: - 1. Custom Actions, Post-Action Navigation & OAuth
 
     @MainActor
+    func testNamedAnswersReachCustomActionAndDismissalOnceWithoutTelemetry() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        session.setTextFieldValue("email", value: "private@example.com")
+        session.setChoiceSelection("topics", values: ["a", "b"])
+        await session.dispatchAction(.object(["type": .string("navigate"), "screen": .string("B")]))
+        session.stateStore.setSwitch("alerts", value: false)
+        session.stateStore.setSlider("score", value: 0)
+        session.stateStore.setPicker("language", value: "tr")
+        session.stateStore.setLocalSwitch("temporary", value: true)
+        session.stateStore.setAccordionExpanded("details", expanded: true)
+        session.setTextFieldValue("cleared", value: "")
+        let answers: [String: AppActorAttributeValue] = [
+            "email": "private@example.com", "topics": .array(["a", "b"]),
+            "alerts": false, "score": 0, "language": "tr"
+        ]
+        session.actionRegistry.registerScreenAction(name: "save") { context in
+            XCTAssertEqual(context.answers, answers)
+            XCTAssertTrue(context.params.isEmpty)
+            return .completed()
+        }
+        var events: [ScreenEvent] = []
+        session.onEvent = { events.append($0) }
+        await session.dispatchAction(.object(["type": .string("customAction"), "name": .string("save")]))
+        await session.dispatchAction(.object(["type": .string("close")]))
+        await session.dismiss()
+        XCTAssertEqual(events, [.customActionCompleted(name: "save", value: nil), .answersCollected(answers), .dismissed])
+        let telemetry = await queue.queuedEvents()
+        XCTAssertFalse(telemetry.isEmpty)
+        let json = String(decoding: try JSONEncoder().encode(telemetry), as: UTF8.self)
+        XCTAssertFalse(json.contains("private@example.com"))
+        XCTAssertFalse(json.contains("answers"))
+    }
+
+    @MainActor
     func testCustomActionTimeoutLateSuppressionAndCorrelation() async throws {
         XCTAssertEqual(ScreenActionRegistry.defaultActionTimeout, .seconds(15))
 

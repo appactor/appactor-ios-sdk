@@ -628,6 +628,7 @@ struct ScreenEventPayload: Encodable {
     enum CodingKeys: String, CodingKey {
         case presentationId = "presentation_id"
         case type
+        case answers
         case outcome
         case packageKey = "package_key"
         case productId = "product_id"
@@ -648,6 +649,9 @@ struct ScreenEventPayload: Encodable {
         switch event {
         case .presented:
             try container.encode("presented", forKey: .type)
+        case .answersCollected(let answers):
+            try container.encode("answers_collected", forKey: .type)
+            try container.encode(answers, forKey: .answers)
         case .dismissed:
             try container.encode("dismissed", forKey: .type)
         case .purchase(let purchase):
@@ -695,6 +699,7 @@ struct ScreenActionRequestedEvent: Encodable {
     let name: String
     let screenId: String
     let params: [String: UIPluginJSONValue]
+    let answers: [String: AppActorAttributeValue]
     let payload: String?
 
     enum CodingKeys: String, CodingKey {
@@ -703,6 +708,7 @@ struct ScreenActionRequestedEvent: Encodable {
         case name
         case screenId = "screen_id"
         case params
+        case answers
         case payload
     }
 
@@ -713,6 +719,7 @@ struct ScreenActionRequestedEvent: Encodable {
         try container.encode(name, forKey: .name)
         try container.encode(screenId, forKey: .screenId)
         try container.encode(params, forKey: .params)
+        try container.encode(answers, forKey: .answers)
         if let payload {
             try container.encode(payload, forKey: .payload)
         } else {
