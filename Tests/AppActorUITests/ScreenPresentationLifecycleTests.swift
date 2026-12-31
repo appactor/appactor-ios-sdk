@@ -674,8 +674,8 @@ final class ScreenPresentationLifecycleTests: XCTestCase {
         XCTAssertTrue(events.contains(.customActionCompleted(name: "ping", value: "ok:ping")))
         XCTAssertTrue(events.contains(.flowRequested(flowId: "upsell_flow")))
         XCTAssertTrue(events.contains {
-            if case .purchase(.failed(packageKey: "missing_pkg", message: _)) = $0 { return true }
-            return false
+            guard case .purchase(let outcome) = $0 else { return false }
+            return outcome.status == .failed && outcome.packageKey == "missing_pkg"
         })
     }
 

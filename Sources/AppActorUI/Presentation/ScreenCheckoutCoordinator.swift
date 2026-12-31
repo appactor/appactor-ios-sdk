@@ -1,4 +1,5 @@
 import Foundation
+import StoreKit
 @_spi(AppActorScreens) import AppActor
 import AppActorScreens
 
@@ -7,6 +8,8 @@ struct ScreenFreshCheckoutPayload: Sendable {
     let package: AppActorPackage
     let terms: AppActorScreenPackageTerms
     let freshProduct: AppActorFreshScreenProduct?
+
+    var productId: String { terms.storeProductId ?? package.storeProductId ?? package.productId }
 
     init(
         package: AppActorPackage,
@@ -189,31 +192,50 @@ struct ScreenCheckoutClient {
 
     nonisolated static func mapPurchaseResult(
         _ result: AppActorPurchaseResult,
-        packageKey: String?
+        packageKey: String,
+        productId: String
     ) -> ScreenPurchaseOutcome {
         switch result {
-        case .success(_, let info):
-            return .success(packageKey: packageKey, transactionId: info?.transactionId)
-        case .queued(_, let info):
-            return .queued(packageKey: packageKey, transactionId: info?.transactionId)
+        case .success(let customer, let purchase):
+            return .init(
+                status: .success, packageKey: packageKey, productId: purchase?.productId ?? productId,
+                transactionId: purchase?.transactionId, activeEntitlementKeys: customer.activeEntitlementKeys
+            )
+        case .queued(let customer, let purchase):
+            return .init(
+                status: .queued, packageKey: packageKey, productId: purchase?.productId ?? productId,
+                transactionId: purchase?.transactionId, activeEntitlementKeys: customer?.activeEntitlementKeys
+            )
         case .pending:
-            return .pending(packageKey: packageKey)
+            return .init(status: .pending, packageKey: packageKey, productId: productId)
         case .cancelled:
-            return .cancelled(packageKey: packageKey)
+            return .init(status: .cancelled, packageKey: packageKey, productId: productId)
         }
     }
 
-    nonisolated static func mapPurchaseError(_ error: Error, packageKey: String?) -> ScreenPurchaseOutcome {
-        if error is CancellationError {
-            return .cancelled(packageKey: packageKey)
+    nonisolated static func mapPurchaseError(
+        _ error: Error, packageKey: String, productId: String
+    ) -> ScreenPurchaseOutcome {
+        if isCancellation(error) {
+            return .init(status: .cancelled, packageKey: packageKey, productId: productId)
         }
-        return .failed(packageKey: packageKey, message: error.localizedDescription)
+        let sdkError = error as? AppActorError
+        return .init(
+            status: .failed, packageKey: packageKey, productId: productId,
+            code: sdkError?.code, message: sdkError?.message ?? error.localizedDescription
+        )
     }
 
     nonisolated static func mapRestoreError(_ error: Error) -> ScreenRestoreOutcome {
-        if error is CancellationError {
-            return .cancelled
+        if isCancellation(error) {
+            return .init(status: .cancelled)
         }
-        return .failed(message: error.localizedDescription)
+        let sdkError = error as? AppActorError
+        return .init(status: .failed, code: sdkError?.code, message: sdkError?.message ?? error.localizedDescription)
+    }
+
+    private nonisolated static func isCancellation(_ error: Error) -> Bool {
+        if case .userCancelled? = error as? StoreKitError { return true }
+        return error is CancellationError
     }
 }
