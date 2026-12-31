@@ -1,15 +1,27 @@
 import Foundation
 @_spi(AppActorScreens) import AppActor
 
-/// Flat `screen_shown` telemetry event payload.
+package enum ScreenDismissReason: String, Sendable {
+    case userDismissed = "user_dismissed"
+    case purchased
+    case restored
+    case hostDismissed = "host_dismissed"
+}
+
+struct ScreenStepVisit: Sendable {
+    let stepId: String
+    let visitId = UUID().uuidString.lowercased()
+}
+
+/// Flat screen funnel event with attribution fixed at the first visible frame.
 ///
 /// Only non-`nil` optional fields are encoded. Never carries nested `screenContext`,
 /// `TextField` values, or `FlowStateStore` data.
 public struct ScreenTelemetryEvent: Codable, Sendable, Equatable {
-    public let eventId: String
-    public let eventType: String
+    public private(set) var eventId: String
+    public private(set) var eventType: String
     public let environment: String
-    public let occurredAt: String
+    public private(set) var occurredAt: String
     public let screenId: String?
     public let revisionId: String?
     public let buildId: String?
@@ -19,6 +31,10 @@ public struct ScreenTelemetryEvent: Codable, Sendable, Equatable {
     public let splitVersion: Int?
     public let presentationId: String?
     public let appUserId: String?
+    public private(set) var presentationDay: String?
+    public private(set) var stepId: String?
+    public private(set) var visitId: String?
+    public private(set) var dismissReason: String?
 
     public init(
         eventId: String = UUID().uuidString.lowercased(),
@@ -38,6 +54,7 @@ public struct ScreenTelemetryEvent: Codable, Sendable, Equatable {
         self.eventType = "screen_shown"
         self.environment = environment.rawValue
         self.occurredAt = occurredAt
+        self.presentationDay = String(occurredAt.prefix(10))
         self.screenId = screenId
         self.revisionId = revisionId
         self.buildId = buildId
@@ -50,7 +67,7 @@ public struct ScreenTelemetryEvent: Codable, Sendable, Equatable {
     }
 
     init?(exposure: ScreenShownExposure, eventId: String = UUID().uuidString.lowercased()) {
-        guard exposure.environment.supportsCatalogManifest,
+        guard exposure.environment == .production, !exposure.presentationId.isEmpty,
               exposure.occurredAt.isFinite else {
             return nil
         }
@@ -69,6 +86,55 @@ public struct ScreenTelemetryEvent: Codable, Sendable, Equatable {
             appUserId: exposure.appUserId
         )
     }
+
+    enum Action {
+        case viewed(ScreenStepVisit)
+        case completed(ScreenStepVisit)
+        case dismissed(ScreenDismissReason, stepId: String?)
+    }
+
+    /// Only the original exposure can supply attribution for subsequent events.
+    func followUp(_ action: Action, at timestamp: TimeInterval) -> Self {
+        var event = self
+        event.eventId = UUID().uuidString.lowercased()
+        event.occurredAt = ScreenTelemetryQueue.formatISO8601UTC(timestamp)
+        switch action {
+        case .viewed(let visit):
+            event.eventType = "step_viewed"
+            event.stepId = visit.stepId
+            event.visitId = visit.visitId
+        case .completed(let visit):
+            event.eventType = "step_completed"
+            event.stepId = visit.stepId
+            event.visitId = visit.visitId
+        case .dismissed(let reason, let stepId):
+            event.eventType = "flow_dismissed"
+            event.stepId = stepId
+            event.dismissReason = reason.rawValue
+        }
+        return event
+    }
+
+    /// Pre-0.1.16 queues contained only screen_shown, whose UTC timestamp fixes the day.
+    fileprivate func restoredForDelivery() -> Self? {
+        guard environment == ScreenEnvironment.production.rawValue,
+              presentationId?.isEmpty == false, UUID(uuidString: eventId) != nil else { return nil }
+        var event = self
+        switch eventType {
+        case "screen_shown":
+            guard stepId == nil, visitId == nil, dismissReason == nil else { return nil }
+            event.presentationDay = String(occurredAt.prefix(10))
+        case "step_viewed", "step_completed":
+            guard stepId?.isEmpty == false, let visitId, UUID(uuidString: visitId) != nil,
+                  dismissReason == nil else { return nil }
+        case "flow_dismissed":
+            guard visitId == nil, let dismissReason, ScreenDismissReason(rawValue: dismissReason) != nil else { return nil }
+        default:
+            return nil
+        }
+        guard event.presentationDay?.count == 10 else { return nil }
+        return event
+    }
 }
 
 /// Request body sent to `POST /v1/telemetry/batch`.
@@ -82,7 +148,7 @@ public struct ScreenTelemetryBatchRequest: Codable, Sendable, Equatable {
     }
 }
 
-/// Bounded, disk-backed telemetry queue for `screen_shown` events.
+/// Bounded, disk-backed telemetry queue for production screen events.
 /// Delivers events in small batches with automatic retry and backoff.
 public actor ScreenTelemetryQueue {
     public static let batchPath = "/v1/telemetry/batch"
@@ -277,22 +343,23 @@ public actor ScreenTelemetryQueue {
     // MARK: - Public API
 
     /// Enqueues a single committed `screen_shown` exposure.
-    /// Returns `false` and writes nothing for `.preview` or mismatched environments.
     @discardableResult
     public func enqueue(_ exposure: ScreenShownExposure) -> Bool {
-        guard environment.supportsCatalogManifest,
-              exposure.environment.supportsCatalogManifest,
-              exposure.environment == environment,
-              let event = ScreenTelemetryEvent(exposure: exposure) else {
-            return false
-        }
-        guard let singleBody = encodeBatch(batchId: UUID().uuidString.lowercased(), events: [event]),
-              singleBody.count <= maxBatchBytes else {
-            return false
-        }
+        guard let event = ScreenTelemetryEvent(exposure: exposure) else { return false }
+        return enqueue([event])
+    }
 
+    /// Persist a transition together so completion always precedes the next view.
+    @discardableResult
+    func enqueue(_ transition: [ScreenTelemetryEvent]) -> Bool {
+        guard environment == .production, !transition.isEmpty else { return false }
+        for event in transition {
+            guard event.environment == environment.rawValue,
+                  let body = encodeBatch(batchId: UUID().uuidString.lowercased(), events: [event]),
+                  body.count <= maxBatchBytes else { return false }
+        }
         loadIfNeeded()
-        events.append(event)
+        events.append(contentsOf: transition)
         persist()
 
         guard autoFlushEnabled else { return true }
@@ -307,14 +374,14 @@ public actor ScreenTelemetryQueue {
 
     /// Number of queued (unacknowledged) events currently persisted.
     public func queuedEventCount() -> Int {
-        guard environment.supportsCatalogManifest else { return 0 }
+        guard environment == .production else { return 0 }
         loadIfNeeded()
         return events.count
     }
 
     /// Snapshot of currently queued events (oldest first).
     public func queuedEvents() -> [ScreenTelemetryEvent] {
-        guard environment.supportsCatalogManifest else { return [] }
+        guard environment == .production else { return [] }
         loadIfNeeded()
         return events
     }
@@ -322,7 +389,7 @@ public actor ScreenTelemetryQueue {
     /// Flushes queued telemetry batches to `POST /v1/telemetry/batch`.
     /// Set `respectBackoff: true` for background/automatic triggers so active retry backoff is honored.
     public func flush(respectBackoff: Bool = false) async {
-        guard environment.supportsCatalogManifest else { return }
+        guard environment == .production else { return }
         loadIfNeeded()
 
         if isFlushing {
@@ -821,7 +888,7 @@ public actor ScreenTelemetryQueue {
             return
         }
 
-        let record: PersistedQueue
+        var record: PersistedQueue
         do {
             record = try decoder.decode(PersistedQueue.self, from: data)
         } catch is DecodingError {
@@ -839,6 +906,7 @@ public actor ScreenTelemetryQueue {
             return
         }
 
+        record.events = record.events.compactMap { $0.restoredForDelivery() }
         let hadBufferedEvents = !events.isEmpty
         if hadBufferedEvents {
             var seen = Set<String>()
@@ -861,7 +929,7 @@ public actor ScreenTelemetryQueue {
     }
 
     private func persist() {
-        guard environment.supportsCatalogManifest, loaded else { return }
+        guard environment == .production, loaded else { return }
         guard let data = encodePersistedWithinByteCap() else { return }
         try? ScreenStorageNamespace.writeAtomically(
             data,

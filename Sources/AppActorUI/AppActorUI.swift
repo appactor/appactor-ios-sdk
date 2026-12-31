@@ -780,7 +780,7 @@ public final class AppActorUI {
                 apiKey: snapshot.apiKey,
                 environment: configuration.environment
             )
-            if configuration.environment.supportsCatalogManifest {
+            if configuration.environment == .production {
                 queue = ScreenTelemetryQueue(
                     baseURL: snapshot.baseURL,
                     apiKey: snapshot.apiKey,

@@ -410,16 +410,16 @@ final class ScreenTelemetryQueueTests: XCTestCase {
         let queue = ScreenTelemetryQueue(
             baseURL: baseURL,
             apiKey: apiKey,
-            environment: .sandbox,
+            environment: .production,
             storageBaseDirectory: tempDir,
             session: session,
             nowProvider: { self.baseNow },
             autoFlushEnabled: false
         )
 
-        _ = await queue.enqueue(makeExposure(environment: .sandbox, presentationId: "pres-with-user", appUserId: "user_99"))
+        _ = await queue.enqueue(makeExposure(environment: .production, presentationId: "pres-with-user", appUserId: "user_99"))
         _ = await queue.enqueue(makeExposure(
-            environment: .sandbox,
+            environment: .production,
             campaignId: nil,
             variantId: nil,
             splitVersion: nil,
@@ -449,11 +449,12 @@ final class ScreenTelemetryQueueTests: XCTestCase {
         let allowedKeys: Set<String> = [
             "eventId", "eventType", "environment", "occurredAt",
             "screenId", "revisionId", "buildId", "placementId",
-            "campaignId", "variantId", "splitVersion", "presentationId", "appUserId"
+            "campaignId", "variantId", "splitVersion", "presentationId", "appUserId", "presentationDay"
         ]
         for event in events {
             XCTAssertEqual(event["eventType"] as? String, "screen_shown")
-            XCTAssertEqual(event["environment"] as? String, "sandbox")
+            XCTAssertEqual(event["environment"] as? String, "production")
+            XCTAssertEqual(event["presentationDay"] as? String, "2025-12-27")
             XCTAssertNil(event["screenContext"])
             XCTAssertTrue(Set(event.keys).isSubset(of: allowedKeys))
             XCTAssertNotNil(UUID(uuidString: try XCTUnwrap(event["eventId"] as? String)))
@@ -494,6 +495,12 @@ final class ScreenTelemetryQueueTests: XCTestCase {
             autoFlushEnabled: false
         )
 
+        let sandboxQueue = ScreenTelemetryQueue(
+            baseURL: baseURL, apiKey: apiKey, environment: .sandbox, storageBaseDirectory: tempDir,
+            transport: { _ in fatalError("Sandbox must never send production telemetry") }
+        )
+        let sandboxEnq = await sandboxQueue.enqueue(makeExposure(environment: .sandbox))
+        XCTAssertFalse(sandboxEnq)
         let previewEnq = await previewQueue.enqueue(makeExposure(environment: .preview))
         let prodPreviewEnq = await prodQueue.enqueue(makeExposure(environment: .preview))
         let previewCount = await previewQueue.queuedEventCount()
@@ -740,7 +747,7 @@ final class ScreenTelemetryQueueTests: XCTestCase {
         let immediateQueue = ScreenTelemetryQueue(
             baseURL: baseURL,
             apiKey: apiKey,
-            environment: .sandbox,
+            environment: .production,
             storageBaseDirectory: tempDir,
             transport: { request in
                 let json = try self.decodeBodyJSON(request)
@@ -754,7 +761,7 @@ final class ScreenTelemetryQueueTests: XCTestCase {
             autoFlushEnabled: true
         )
         for i in 0..<25 {
-            _ = await immediateQueue.enqueue(makeExposure(environment: .sandbox, presentationId: "imm-\(i)"))
+            _ = await immediateQueue.enqueue(makeExposure(environment: .production, presentationId: "imm-\(i)"))
         }
         await fulfillment(of: [immediateSignal], timeout: 2.0)
         await immediateQueue.flush()

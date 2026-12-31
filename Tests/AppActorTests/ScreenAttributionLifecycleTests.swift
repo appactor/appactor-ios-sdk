@@ -14,7 +14,8 @@ final class ScreenAttributionLifecycleTests: XCTestCase {
         revisionId: "00000000-0000-7000-8000-000000000301",
         buildId: "00000000-0000-7000-8000-000000000401",
         environment: "production",
-        packageKey: "annual_pro"
+        packageKey: "annual_pro",
+        stepId: "checkout"
     )
 
     @MainActor
@@ -29,7 +30,8 @@ final class ScreenAttributionLifecycleTests: XCTestCase {
             revisionId: fullContext.revisionId,
             buildId: fullContext.buildId,
             environment: fullContext.environment,
-            packageKey: nil
+            packageKey: nil,
+            stepId: fullContext.stepId
         )
         let filled = AppActor.resolveScreenContextForPurchase(withoutPackageKey, packageLookupKey: "annual_pro")
         XCTAssertEqual(filled, fullContext)
@@ -48,7 +50,8 @@ final class ScreenAttributionLifecycleTests: XCTestCase {
                 revisionId: fullContext.revisionId,
                 buildId: fullContext.buildId,
                 environment: fullContext.environment,
-                packageKey: blank
+                packageKey: blank,
+                stepId: fullContext.stepId
             )
             XCTAssertEqual(
                 AppActor.resolveScreenContextForPurchase(blankPackageKey, packageLookupKey: "annual_pro"),
@@ -330,7 +333,7 @@ final class ScreenAttributionLifecycleTests: XCTestCase {
         }
         XCTAssertEqual(screenRequests[1].clientDeliverySource, "queue_retry")
 
-        // Verify JSON encoding preserves exact 10 camelCase keys.
+        // Verify JSON encoding preserves exact camelCase keys.
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .useDefaultKeys
         let encoded = try encoder.encode(screenRequests[1])
@@ -339,7 +342,7 @@ final class ScreenAttributionLifecycleTests: XCTestCase {
         XCTAssertEqual(Set(encodedContext.keys), Set([
             "placementId", "campaignId", "variantId", "splitVersion",
             "presentationId", "screenId", "revisionId", "buildId",
-            "environment", "packageKey"
+            "environment", "packageKey", "stepId"
         ]))
 
         for txId in ["1002", "1003", "1004"] {
@@ -467,7 +470,7 @@ final class ScreenAttributionLifecycleTests: XCTestCase {
         XCTAssertEqual(client.postRestoreCalls.count, 1)
         XCTAssertEqual(client.postRestoreCalls[0].transactions.map(\.transactionId), ["7002"])
 
-        // Attributed transaction was delivered via /receipt with all 10 screenContext fields intact.
+        // Attributed transaction was delivered via /receipt with all screenContext fields intact.
         let attrReceipt = try XCTUnwrap(client.postReceiptCalls.first { $0.transactionId == "7001" })
         XCTAssertEqual(attrReceipt.screenContext, fullContext)
         XCTAssertNil(client.postReceiptCalls.first { $0.transactionId == "7002" })
