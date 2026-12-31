@@ -447,18 +447,31 @@ final class AppActorUIPluginTests: XCTestCase {
             withJson: #"{"name":"host.echo"}"#
         )
         let handler = try XCTUnwrap(AppActorUI.shared.actionRegistry.customActionHandler(named: "host.echo"))
+        let session = try ScreenPresentationSession(
+            flow: .init(
+                schemaVersion: "1.0", compilerDigest: "test", minSdkVersion: "0.0.1", capabilities: [],
+                id: "echo", language: "en", direction: .ltr, entry: "s1",
+                screens: [.init(id: "s1"), .init(id: "next")]
+            ),
+            actionRegistry: AppActorUI.shared.actionRegistry
+        )
 
         let plainTask = Task {
-            await handler(ScreenActionContext(name: "host.echo", screenId: "s1", params: ["payload": .string("plain")]))
+            await session.dispatchAction(.object([
+                "type": .string("customAction"), "name": .string("host.echo"),
+                "payload": .string("hello"), "screen": .string("next"), "stack": .string("push")
+            ]))
         }
         let plainEvent = try decodeObject(await recorder.nextEvent(named: "screen_action_requested").json)
-        XCTAssertEqual(plainEvent["payload"] as? String, "plain")
+        XCTAssertEqual(plainEvent["payload"] as? String, "hello")
         XCTAssertEqual((plainEvent["params"] as? [String: Any])?.isEmpty, true)
+        XCTAssertEqual(session.activeScreen?.id, "s1")
         _ = await AppActorUIPlugin.shared.execute(
             method: "complete_screen_action",
             withJson: "{\"call_id\":\"\(plainEvent["call_id"] as! String)\",\"status\":\"completed\"}"
         )
-        _ = await plainTask.value
+        await plainTask.value
+        XCTAssertEqual(session.navigationState.stack, ["s1", "next"])
 
         let jsonRawPayload = #"{"tier":"pro","count":3,"enabled":true,"extra":null}"#
         let objTask = Task {
@@ -478,7 +491,10 @@ final class AppActorUIPluginTests: XCTestCase {
         _ = await objTask.value
 
         let emptyTask = Task {
-            await handler(ScreenActionContext(name: "host.echo", screenId: "s1", params: [:]))
+            await session.dispatchAction(.object([
+                "type": .string("customAction"), "name": .string("host.echo"),
+                "flow": .string("external"), "stack": .string("push")
+            ]))
         }
         let emptyEvent = try decodeObject(await recorder.nextEvent(named: "screen_action_requested").json)
         XCTAssertEqual((emptyEvent["params"] as? [String: Any])?.isEmpty, true)
@@ -487,7 +503,7 @@ final class AppActorUIPluginTests: XCTestCase {
             method: "complete_screen_action",
             withJson: "{\"call_id\":\"\(emptyEvent["call_id"] as! String)\",\"status\":\"completed\"}"
         )
-        _ = await emptyTask.value
+        await emptyTask.value
     }
 
     func testHttpsDeepLinkFlagPreserved() async throws {

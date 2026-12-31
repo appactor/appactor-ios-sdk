@@ -74,7 +74,7 @@ struct ScreenCorrelatedActionResult: Sendable, Equatable {
 final class ScreenActionRegistry {
     nonisolated static let defaultActionTimeout: Duration = .seconds(15)
 
-    /// Timeout applied strictly to ordinary custom actions (`customAction` / `action`).
+    /// Timeout applied strictly to ordinary custom actions (`customAction`).
     /// Never applied to external browser / OAuth handoffs.
     var actionTimeout: Duration
 

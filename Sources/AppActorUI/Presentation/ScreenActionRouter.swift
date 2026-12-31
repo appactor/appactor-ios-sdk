@@ -20,6 +20,15 @@ struct ScreenActionEvent: Sendable, Equatable {
     var type: String? {
         action["type"]?.stringValue
     }
+
+    static func requiresGateValidation(_ action: [String: JSONValue]?) -> Bool {
+        guard let action else { return false }
+        switch action["type"]?.stringValue {
+        case "navigate": return true
+        case "customAction": return action["screen"]?.stringValue != nil || action["flow"]?.stringValue != nil
+        default: return false
+        }
+    }
 }
 
 /// Extension seam allowing custom routing over built-in actions, checkout, state, and external URLs.
@@ -109,38 +118,41 @@ final class DefaultScreenActionRouter: ScreenActionRouting {
             await session.performPurchase(actionDict: actionDict, sourceNodeId: sourceNodeId)
         case "restore":
             await session.performRestore(sourceNodeId: sourceNodeId)
-        case "customAction", "action", "onAction":
-            if let sourceNodeId, session.inFlightNodeIds.contains(sourceNodeId) {
-                break
+        case "customAction":
+            guard !session.isDismissed,
+                  let actionName = actionDict["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !actionName.isEmpty else { return }
+            if !gatesAlreadyValidated, ScreenActionEvent.requiresGateValidation(actionDict) {
+                guard session.validateCurrentScreenGates(announceFailure: true).isValid else { return }
             }
             let originatingGeneration = session.screenGeneration
-            let actionName = (actionDict["name"]?.stringValue ?? actionDict["action"]?.stringValue ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let params: [String: JSONValue] = {
-                if let explicit = actionDict["params"]?.objectValue {
-                    return explicit
-                }
-                return actionDict.filter { $0.key != "type" && $0.key != "name" && $0.key != "action" }
-            }()
-            let handled = await session.performCustomAction(
+            var params = (actionDict["params"]?.objectValue ?? actionDict).filter {
+                !["type", "name", "action", "screen", "flow", "stack"].contains($0.key)
+            }
+            let payload = Self.extractCustomActionPayload(from: actionDict)
+            if let payload {
+                params["payload"] = .string(payload)
+            }
+            let outcome = await session.performCustomAction(
                 name: actionName,
                 params: params,
                 sourceNodeId: sourceNodeId
             )
-            if !handled {
-                if !session.isDismissed && !actionName.isEmpty {
-                    let payload = Self.extractCustomActionPayload(from: actionDict)
-                    session.recordLastAction("customAction \(actionName)")
-                    session.emitEvent(.customAction(name: actionName, payload: payload))
-                }
+            switch outcome {
+            case .handled(.completed):
+                await performPostActionNavigation(
+                    actionDict: actionDict,
+                    session: session,
+                    originatingGeneration: originatingGeneration
+                )
+            case .unregistered:
+                session.recordLastAction("customAction \(actionName)")
+                session.emitEvent(.customAction(name: actionName, payload: payload))
                 let event = ScreenActionEvent(action: actionDict, sourceNodeId: sourceNodeId, screenId: currentScreenId)
                 await fallbackHandler?(event)
+            case .handled, .suppressed:
+                break
             }
-            await performPostActionNavigation(
-                actionDict: actionDict,
-                session: session,
-                originatingGeneration: originatingGeneration
-            )
         case "haptic":
             ScreenHaptics.trigger(actionDict["haptic"]?.stringValue ?? actionDict["style"]?.stringValue)
         case "redeemOfferCode":
@@ -217,7 +229,8 @@ final class DefaultScreenActionRouter: ScreenActionRouting {
         if let targetFlow {
             navDict["flow"] = .string(targetFlow)
         }
-        _ = await session.performNavigationAction(navDict, gatesAlreadyValidated: true)
+        // Inputs can change while the handler is suspended.
+        _ = await session.handleNavigationAction(navDict)
     }
 
     private func presentOfferCodeSheetIfAvailable() async -> Bool {
