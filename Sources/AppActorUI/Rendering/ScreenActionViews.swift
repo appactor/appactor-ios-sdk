@@ -94,7 +94,7 @@ struct ScreenButtonView: View {
         let requiresGates = ScreenActionEvent.requiresGateValidation(onTapDict)
         let isClose = actionType == "close"
         let isStoreAction = actionType == "purchase" || actionType == "restore"
-        let checksGates = enabled && requiresGates && (node.bool("waits") ?? true)
+        let checksGates = enabled && (actionType == "navigate" ? (node.bool("waits") ?? true) : requiresGates)
         let gateResult = checksGates
             ? session.validateCurrentScreenGates(publishErrors: false, announceFailure: false)
             : .valid

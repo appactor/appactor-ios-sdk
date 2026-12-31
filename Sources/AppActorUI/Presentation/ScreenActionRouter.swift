@@ -126,8 +126,12 @@ final class DefaultScreenActionRouter: ScreenActionRouting {
                 guard session.validateCurrentScreenGates(announceFailure: true).isValid else { return }
             }
             let originatingGeneration = session.screenGeneration
-            let params = (actionDict["params"]?.objectValue ?? actionDict).filter {
+            var params = (actionDict["params"]?.objectValue ?? actionDict).filter {
                 !["type", "name", "action", "screen", "flow", "stack"].contains($0.key)
+            }
+            let payload = Self.extractCustomActionPayload(from: actionDict)
+            if let payload {
+                params["payload"] = .string(payload)
             }
             let outcome = await session.performCustomAction(
                 name: actionName,
@@ -142,7 +146,6 @@ final class DefaultScreenActionRouter: ScreenActionRouting {
                     originatingGeneration: originatingGeneration
                 )
             case .unregistered:
-                let payload = Self.extractCustomActionPayload(from: actionDict)
                 session.recordLastAction("customAction \(actionName)")
                 session.emitEvent(.customAction(name: actionName, payload: payload))
                 let event = ScreenActionEvent(action: actionDict, sourceNodeId: sourceNodeId, screenId: currentScreenId)

@@ -295,6 +295,29 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
     }
 
     @MainActor
+    func testCustomActionWithoutTargetSkipsRequiredFieldValidation() async throws {
+        let screen = ResolvedScreen(id: "gated", presentation: .fullscreen, gates: [
+            .object([
+                "kind": .string("field"), "name": .string("email"),
+                "inputType": .string("email"), "required": .bool(true)
+            ])
+        ])
+        let registry = ScreenActionRegistry()
+        registry.registerScreenAction(name: "skip") { context in
+            XCTAssertEqual(context.params["payload"], .string(#"{"step":1}"#))
+            return .completed()
+        }
+        let session = try ScreenPresentationSession(flow: Self.makeFlow(screens: [screen]), actionRegistry: registry)
+
+        await session.dispatchAction(.object([
+            "type": .string("customAction"), "name": .string("skip"),
+            "payload": .object(["step": .int(1)])
+        ]))
+        XCTAssertEqual(session.lastCustomActionResult?.status, .completed)
+        XCTAssertTrue(session.validationErrors.isEmpty)
+    }
+
+    @MainActor
     func testOAuthBrowserReturnExcludedFrom15sTimeoutAndHttpsEnforced() async throws {
         let registry = ScreenActionRegistry(actionTimeout: .milliseconds(40))
         var openedURLs: [URL] = []
