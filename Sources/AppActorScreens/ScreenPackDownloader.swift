@@ -133,6 +133,12 @@ enum ScreenCompatibilityValidator {
 
 /// Streaming HTTP downloader with redirect blocking and a hard wire-byte cap that cancels immediately on overflow.
 final class BoundedHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    struct HTTPStatusError: LocalizedError {
+        let statusCode: Int
+        let resourceName: String
+        var errorDescription: String? { "Request for \(resourceName) failed with HTTP \(statusCode)." }
+    }
+
     private let maxBytes: Int
     private let allowedStatusCodes: Set<Int>
     private let resourceName: String
@@ -250,7 +256,7 @@ final class BoundedHTTPDownloader: NSObject, URLSessionDataDelegate, @unchecked 
         }
         guard allowedStatusCodes.contains(http.statusCode) else {
             completionHandler(.cancel)
-            finish(with: .failure(ScreenError.failed("Request for \(resourceName) failed with HTTP \(http.statusCode).")))
+            finish(with: .failure(HTTPStatusError(statusCode: http.statusCode, resourceName: resourceName)))
             return
         }
         if http.expectedContentLength > Int64(maxBytes) {

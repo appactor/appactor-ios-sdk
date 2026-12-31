@@ -548,6 +548,33 @@ final class ScreenPresentationLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testConfigureSchedulesCancellableWarmupOnlyForConfiguredCatalog() throws {
+        let env = try makePreparedCoordinator(tempDir: tempDir)
+        let ui = AppActorUI(configurationProvider: { env.snapshotBox.get() })
+        ui.configure(ScreenRuntimeConfiguration(storageBaseDirectory: tempDir))
+        let task = try XCTUnwrap(ui.startupWarmupTask)
+        ui.configure(ScreenRuntimeConfiguration(environment: .preview, storageBaseDirectory: tempDir))
+        XCTAssertTrue(task.isCancelled)
+        XCTAssertNil(ui.startupWarmupTask)
+        ui.configure(ScreenRuntimeConfiguration(storageBaseDirectory: tempDir))
+        let rebuilt = try XCTUnwrap(ui.startupWarmupTask)
+        ui.reset()
+        XCTAssertTrue(rebuilt.isCancelled)
+        let unconfigured = AppActorUI(configurationProvider: { nil })
+        unconfigured.configure()
+        XCTAssertNil(unconfigured.startupWarmupTask)
+    }
+
+    func testStartupWarmupCachesFirstPlacementWithoutExposure() async throws {
+        let env = try makePreparedCoordinator(tempDir: tempDir)
+        await env.coordinator.preloadFirstPlacement(preferredLocales: ["en-US"])
+        let pack = try await env.coordinator.preloadPlacement(placementKey: "paywall", preferredLocales: ["en-US"]).get()
+        let exposures = await env.exposureCounter.count()
+        XCTAssertEqual(pack.source, .cache)
+        XCTAssertEqual(exposures, 0)
+    }
+
+    @MainActor
     func testAppActorUIPreviewReusesCoordinatorAndResetsOnAppActorReset() async throws {
         let apiKey = "pk_test_ui_preview_reset"
         let storage = PreviewInMemoryStorage()

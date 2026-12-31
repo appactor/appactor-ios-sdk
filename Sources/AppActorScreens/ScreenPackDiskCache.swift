@@ -107,8 +107,7 @@ public actor ScreenPackDiskCache {
                 totalBytes -= entry.sizeBytes
             }
 
-            let hasProtectedInCache = projectedEntries.keys.contains { $0 != jsonSha256 && protectedHashes.contains($0) }
-            if hasProtectedInCache && (projectedEntries.count - toEvict.count > maxPacks || totalBytes > maxBytes) {
+            if projectedEntries.count - toEvict.count > maxPacks || totalBytes > maxBytes {
                 throw ScreenError.failed("Pack cache capacity cannot be satisfied without evicting protected packs.")
             }
         }

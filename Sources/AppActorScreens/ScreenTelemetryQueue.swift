@@ -173,6 +173,27 @@ public actor ScreenTelemetryQueue {
         let environment: ScreenEnvironment
         var pendingBatch: PendingBatchMetadata?
         var events: [ScreenTelemetryEvent]
+        let consecutiveFailures: Int
+        let nextRetryAtEpochSeconds: TimeInterval?
+
+        init(queue: isolated ScreenTelemetryQueue) {
+            apiKeySha256 = queue.namespace.apiKeySha256
+            environment = queue.environment
+            pendingBatch = queue.pendingBatch
+            events = queue.events
+            consecutiveFailures = queue.consecutiveFailures
+            nextRetryAtEpochSeconds = queue.nextRetryAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            apiKeySha256 = try values.decode(String.self, forKey: .apiKeySha256)
+            environment = try values.decode(ScreenEnvironment.self, forKey: .environment)
+            pendingBatch = try values.decodeIfPresent(PendingBatchMetadata.self, forKey: .pendingBatch)
+            events = try values.decode([ScreenTelemetryEvent].self, forKey: .events)
+            consecutiveFailures = try values.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0
+            nextRetryAtEpochSeconds = try values.decodeIfPresent(TimeInterval.self, forKey: .nextRetryAtEpochSeconds)
+        }
     }
 
     private enum SendOutcome {
@@ -765,7 +786,7 @@ public actor ScreenTelemetryQueue {
     }
 
     private func applyBackoff(retryAfterSeconds: TimeInterval?) {
-        consecutiveFailures += 1
+        if consecutiveFailures < Int.max { consecutiveFailures += 1 }
         let exponent = Double(max(0, consecutiveFailures - 1))
         let rawBackoff = min(maxBackoffSeconds, baseBackoffSeconds * pow(2.0, exponent))
         let jitter = max(-0.25, min(0.25, jitterProvider()))
@@ -774,7 +795,11 @@ public actor ScreenTelemetryQueue {
             delay = max(delay, min(Self.maxRetryAfterSeconds, retryAfterSeconds))
         }
         nextRetryAt = nowProvider() + delay
+        persist()
+        scheduleBackoffTimer(delay: delay)
+    }
 
+    private func scheduleBackoffTimer(delay: TimeInterval) {
         guard autoFlushEnabled else { return }
         clearBackoffTimer()
         let taskId = UUID()
@@ -828,24 +853,15 @@ public actor ScreenTelemetryQueue {
         try? encoder.encode(ScreenTelemetryBatchRequest(batchId: batchId, events: batchEvents))
     }
 
-    private func makePersistedRecord() -> PersistedQueue {
-        PersistedQueue(
-            apiKeySha256: namespace.apiKeySha256,
-            environment: environment,
-            pendingBatch: pendingBatch,
-            events: events
-        )
-    }
-
     private func encodePersistedWithinByteCap() -> Data? {
         let pendingIds = Set(pendingBatch?.eventIds ?? [])
         var droppedPending = false
 
-        while let data = try? encoder.encode(makePersistedRecord()) {
+        while let data = try? encoder.encode(PersistedQueue(queue: self)) {
             if data.count <= maxQueueBytes {
                 if droppedPending {
                     pendingBatch = nil
-                    return try? encoder.encode(makePersistedRecord())
+                    return try? encoder.encode(PersistedQueue(queue: self))
                 }
                 return data
             }
@@ -923,6 +939,19 @@ public actor ScreenTelemetryQueue {
             events = record.events
         }
         pendingBatch = record.pendingBatch ?? pendingBatch
+        if !events.isEmpty {
+            consecutiveFailures = max(0, record.consecutiveFailures)
+            if let retryAt = record.nextRetryAtEpochSeconds {
+                let now = nowProvider()
+                let remaining = retryAt - now
+                // Bound restored delays just like fresh ones, including after a device clock rollback.
+                if remaining > 0 {
+                    let delay = min(remaining, max(Self.maxRetryAfterSeconds, maxBackoffSeconds * 1.25))
+                    nextRetryAt = now + delay
+                    scheduleBackoffTimer(delay: delay)
+                }
+            }
+        }
         if hadBufferedEvents {
             persist()
         }

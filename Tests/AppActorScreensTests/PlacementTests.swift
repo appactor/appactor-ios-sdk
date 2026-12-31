@@ -721,6 +721,67 @@ final class PlacementTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: namespace.assignmentsFileURL.path))
     }
 
+    func testExpiredManifestUsesOnlyVerifiedCASOnTransientErrorsAndHonorsRevocation() async throws {
+        let dir = ScreensTestCrypto.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (entry, gzip) = makeFixtureEntry(revisionId: "rev-cached")
+        let artifact = try XCTUnwrap(entry.artifacts["en-US"])
+        let campaign = makeCampaign(id: "c1", variants: [makeVariant(id: "v1", entry: entry)])
+        let manifest = PublicScreenManifest(
+            schemaVersion: 1, environment: .production, generation: 7,
+            packBaseUrl: "https://cdn.appactor.test", blockedRevisionIds: [],
+            entries: ["paywall": entry], placements: [.init(id: "p1", key: "start", campaigns: [campaign])]
+        )
+        let offlineKey = Curve25519.Signing.PrivateKey()
+        let h = try makeHarness(manifest: manifest, gzipByKey: [artifact.r2Key: gzip], tempDir: dir,
+                                offlineFallbackKey: offlineKey)
+        defer { MockURLProtocol.unregister(sessionID: h.sessionID) }
+        _ = try await h.coordinator.preloadPlacement(placementKey: "start").get()
+        await h.repository.registerFallbackScreen(placementKey: "start", data:
+            OfflinePackV2VerifierTests.makeSignedEnvelope(privateKey: offlineKey, appId: appId, now: baseNow))
+        h.nowBox.value += 601
+
+        let status = MutableBox(503)
+        MockURLProtocol.register(sessionID: h.sessionID) { request in
+            XCTAssertEqual(request.url?.path, self.manifestPath, "Stale reads must never download packs")
+            switch status.value {
+            case -1: throw URLError(.notConnectedToInternet)
+            case -2:
+                h.monotonicBox.value += 6
+                throw URLError(.timedOut)
+            default: return (status.value, [:], [], 0)
+            }
+        }
+        for failure in [503, -1, -2] {
+            status.value = failure
+            let handle = try await h.coordinator.presentPlacement(placementKey: "start").get()
+            XCTAssertEqual(handle.pack.source, .cache)
+            XCTAssertEqual(handle.pack.manifestGeneration, 7)
+            XCTAssertEqual(handle.campaignId, "c1")
+            await handle.cancel()
+        }
+        let active = await h.repository.currentManifest(environment: .production)
+        XCTAssertNil(active)
+
+        for failure in [403, 200] { // Neither a client error nor an unsigned 200 permits stale Tier 1.
+            status.value = failure
+            let pack = try await h.coordinator.preloadPlacement(placementKey: "start").get()
+            XCTAssertEqual(pack.source, .offlineFallback)
+        }
+        status.value = 503
+        let namespace = ScreenStorageNamespace(baseDirectory: dir, apiKey: apiKey, environment: .production)
+        let cas = ScreenPackDiskCache(directory: namespace.casDirectoryURL)
+        let cached = await cas.load(jsonSha256: artifact.jsonSha256)
+        try Data("corrupt".utf8).write(to: namespace.casDirectoryURL.appendingPathComponent("\(artifact.jsonSha256).json"))
+        let fallback = try await h.coordinator.preloadPlacement(placementKey: "start").get()
+        XCTAssertEqual(fallback.source, .offlineFallback)
+
+        try await cas.store(jsonData: XCTUnwrap(cached), jsonSha256: artifact.jsonSha256)
+        try await ScreenManifestStore(namespace: namespace).saveBlockedRevisions(["REV-CACHED"])
+        let blocked = await h.coordinator.preloadPlacement(placementKey: "start")
+        XCTAssertEqual(blocked, .failure(.skipped(reason: "no_matching_campaign")))
+    }
+
     func testOnlineNoMatchNeverFallsBackToOfflineWhileUnavailableDoes() async throws {
         let tempDir = ScreensTestCrypto.makeTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }

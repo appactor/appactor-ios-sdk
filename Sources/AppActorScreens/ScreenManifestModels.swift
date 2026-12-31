@@ -374,6 +374,7 @@ public struct ManifestSnapshot: Sendable, Equatable {
     public let expiresAt: TimeInterval
     public let keyId: String?
     public let contentChanged: Bool
+    var isStaleIfError = false
 
     public init(
         manifest: PublicScreenManifest,

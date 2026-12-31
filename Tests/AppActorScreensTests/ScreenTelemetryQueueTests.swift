@@ -514,6 +514,59 @@ final class ScreenTelemetryQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: previewNS.telemetryQueueFileURL.path))
     }
 
+    func testRestartHonorsRetryAfterAndContinuesExponentialBackoff() async throws {
+        let dir = ScreensTestCrypto.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let now = MutableBox(baseNow)
+        let hits = AtomicCounter()
+        func queue() -> ScreenTelemetryQueue {
+            ScreenTelemetryQueue(
+                baseURL: baseURL, apiKey: apiKey, environment: .production, storageBaseDirectory: dir,
+                transport: { request in
+                    let first = hits.increment() == 1
+                    return (Data(), self.makeHTTPResponse(url: request.url!, status: first ? 429 : 503,
+                                                          headers: first ? ["Retry-After": "12"] : [:]))
+                },
+                nowProvider: { now.value }, jitterProvider: { 0 }, autoFlushEnabled: false
+            )
+        }
+        let initial = queue()
+        await initial.enqueue(makeExposure())
+        await initial.flush()
+        now.value += 5
+        let restored = queue()
+        await restored.flush(respectBackoff: true)
+        let retryAt = await restored.nextRetryAt
+        XCTAssertEqual(retryAt, baseNow + 12)
+        XCTAssertEqual(hits.value, 1)
+        now.value += 7
+        await restored.flush(respectBackoff: true)
+        let failures = await restored.consecutiveFailures
+        let nextRetry = await restored.nextRetryAt
+        XCTAssertEqual(hits.value, 2)
+        XCTAssertEqual(failures, 2)
+        XCTAssertEqual(nextRetry, now.value + 2)
+    }
+
+    func testLegacyQueueWithoutRetryFieldsStillDelivers() async throws {
+        let dir = ScreensTestCrypto.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ns = ScreenStorageNamespace(baseDirectory: dir, apiKey: apiKey, environment: .production)
+        let event = try XCTUnwrap(ScreenTelemetryEvent(exposure: makeExposure()))
+        let legacy = try JSONSerialization.data(withJSONObject: [
+            "apiKeySha256": ns.apiKeySha256, "environment": "production",
+            "events": try JSONSerialization.jsonObject(with: JSONEncoder().encode([event]))
+        ])
+        try ScreenStorageNamespace.ensureNoBackupDirectory(ns.rootDirectory)
+        try legacy.write(to: ns.telemetryQueueFileURL)
+        let queue = ScreenTelemetryQueue(baseURL: baseURL, apiKey: apiKey, environment: .production,
+                                         storageBaseDirectory: dir, autoFlushEnabled: false)
+        let restored = await queue.queuedEvents()
+        let failures = await queue.consecutiveFailures
+        XCTAssertEqual(restored, [event])
+        XCTAssertEqual(failures, 0)
+    }
+
     func testBackoffOn429HonorsRetryAfterAndNetworkRecoveryFlushesImmediately() async throws {
         let tempDir = ScreensTestCrypto.makeTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
