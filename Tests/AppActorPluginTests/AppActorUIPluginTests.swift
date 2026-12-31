@@ -192,7 +192,8 @@ final class AppActorUIPluginTests: XCTestCase {
         let context = ScreenActionContext(
             name: "host.sync",
             screenId: "scr_1",
-            params: ["user_tier": .string("pro"), "count": .number(2), "beta": .bool(true)]
+            params: ["user_tier": .string("pro"), "count": .number(2), "beta": .bool(true)],
+            answers: ["goal": .string("learn")]
         )
 
         // First call: mismatched action_id rejected without consuming slot; valid reply wins; duplicate rejected.
@@ -203,6 +204,7 @@ final class AppActorUIPluginTests: XCTestCase {
         let firstActionId = try XCTUnwrap(firstPayload["action_id"] as? String)
         XCTAssertEqual(firstPayload["name"] as? String, "host.sync")
         XCTAssertEqual(firstPayload["screen_id"] as? String, "scr_1")
+        XCTAssertEqual(firstPayload["answers"] as? [String: String], ["goal": "learn"])
         let params = try XCTUnwrap(firstPayload["params"] as? [String: Any])
         XCTAssertEqual(params["user_tier"] as? String, "pro")
         XCTAssertEqual(params["count"] as? Double, 2)
@@ -412,6 +414,10 @@ final class AppActorUIPluginTests: XCTestCase {
     func testScreenEventEncodingMatchesContract() throws {
         try assertScreenEvent(.presented, #"{"presentation_id":"p","type":"presented"}"#)
         try assertScreenEvent(.dismissed, #"{"presentation_id":"p","type":"dismissed"}"#)
+        try assertScreenEvent(
+            .answersCollected(["topics": .array(["a", "b"]), "alerts": false, "score": 2]),
+            #"{"presentation_id":"p","type":"answers_collected","answers":{"topics":["a","b"],"alerts":false,"score":2}}"#
+        )
         try assertScreenEvent(
             .customActionCompleted(name: "sync", value: "done"),
             #"{"presentation_id":"p","type":"custom_action_completed","name":"sync","value":"done"}"#

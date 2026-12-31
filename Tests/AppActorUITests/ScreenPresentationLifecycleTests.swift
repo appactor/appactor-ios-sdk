@@ -215,7 +215,20 @@ final class ScreenPresentationLifecycleTests: XCTestCase {
         XCTAssertEqual(openNested.reason, .sheetAlreadyOpen)
         XCTAssertEqual(session.activeSheetScreen?.id, "sheet1")
 
-        // Interactive pull-down dismiss restores underlying root screen.
+        // Pull-down is blocked only while a store action is active.
+        #if os(iOS)
+        let controller = ScreenHostingController(session: session, onDismissComplete: {})
+        #endif
+        session.isStoreActionInFlight = true
+        #if os(iOS)
+        XCTAssertTrue(controller.isModalInPresentation)
+        #endif
+        await session.handleInteractiveSheetDismiss()
+        XCTAssertEqual(session.activeSheetScreen?.id, "sheet1")
+        session.isStoreActionInFlight = false
+        #if os(iOS)
+        XCTAssertFalse(controller.isModalInPresentation)
+        #endif
         await session.handleInteractiveSheetDismiss()
         XCTAssertNil(session.activeSheetScreen)
         XCTAssertEqual(session.activeScreen?.id, "root")
@@ -836,7 +849,7 @@ final class ScreenPresentationLifecycleTests: XCTestCase {
     }
 
     @MainActor
-    func testPurchaseAndRestoreCompletedAfterDismissalDoNotEmitLateEvents() async throws {
+    func testPurchaseAndRestoreDeliverOutcomesAfterCloseThenReleaseCallbacks() async throws {
         let package = AppActorPackage(
             id: "pkg-late-1",
             lookupKey: "annual",
@@ -879,8 +892,9 @@ final class ScreenPresentationLifecycleTests: XCTestCase {
             screens: [ResolvedScreen(id: "root", presentation: .fullscreen)]
         )
 
-        // Purchase completes after dismissal -> no `.purchase` event after `.dismissed`.
         var purchaseEvents: [ScreenEvent] = []
+        var globalEvents: [ScreenEvent] = []
+        var purchases: [ScreenPurchaseOutcome] = []
         var purchaseContinuation: CheckedContinuation<AppActorPurchaseResult, Never>?
         let purchaseStarted = expectation(description: "executePurchase started")
         let purchaseClient = ScreenCheckoutClient(
@@ -897,20 +911,30 @@ final class ScreenPresentationLifecycleTests: XCTestCase {
         let purchaseSession = try ScreenPresentationSession(
             flow: flow,
             checkoutClient: purchaseClient,
-            onEvent: { purchaseEvents.append($0) }
+            onEvent: { purchaseEvents.append($0) },
+            globalEventHandler: { _, event in globalEvents.append(event) }
         )
+        purchaseSession.onPurchaseOutcome = { purchases.append($0) }
         purchaseSession.recordDisplayedPackageTerms(offeringKey: nil, packageKey: "annual", terms: terms)
         let purchaseTask = Task { @MainActor in
             await purchaseSession.performPurchase(actionDict: ["type": .string("purchase"), "package": .string("annual")])
         }
         await fulfillment(of: [purchaseStarted], timeout: 1.0)
-        await purchaseSession.dismiss()
+        await purchaseSession.dispatchAction(.object(["type": .string("close")]))
+        XCTAssertEqual(purchaseEvents, [.dismissed])
         purchaseContinuation?.resume(returning: .success(customerInfo: customerInfo, purchaseInfo: nil))
         await purchaseTask.value
 
-        XCTAssertEqual(purchaseEvents, [.dismissed])
+        let purchase = ScreenPurchaseOutcome(status: .success, packageKey: "annual", productId: "prod_annual")
+        XCTAssertEqual(purchaseEvents, [.dismissed, .purchase(purchase)])
+        XCTAssertEqual(globalEvents, purchaseEvents)
+        XCTAssertEqual(purchases, [purchase])
+        XCTAssertNil(purchaseSession.onEvent)
+        XCTAssertNil(purchaseSession.globalEventHandler)
+        XCTAssertNil(purchaseSession.onPurchaseOutcome)
 
-        // Restore completes after dismissal -> no `.restore` event after `.dismissed`.
+        globalEvents.removeAll()
+        var restores: [ScreenRestoreOutcome] = []
         var restoreEvents: [ScreenEvent] = []
         var restoreContinuation: CheckedContinuation<AppActorCustomerInfo, Never>?
         let restoreStarted = expectation(description: "restorePurchases started")
@@ -928,17 +952,26 @@ final class ScreenPresentationLifecycleTests: XCTestCase {
         let restoreSession = try ScreenPresentationSession(
             flow: flow,
             checkoutClient: restoreClient,
-            onEvent: { restoreEvents.append($0) }
+            onEvent: { restoreEvents.append($0) },
+            globalEventHandler: { _, event in globalEvents.append(event) }
         )
+        restoreSession.onRestoreOutcome = { restores.append($0) }
         let restoreTask = Task { @MainActor in
             await restoreSession.performRestore()
         }
         await fulfillment(of: [restoreStarted], timeout: 1.0)
-        await restoreSession.dismiss()
+        await restoreSession.dispatchAction(.object(["type": .string("close")]))
+        XCTAssertEqual(restoreEvents, [.dismissed])
         restoreContinuation?.resume(returning: customerInfo)
         await restoreTask.value
 
-        XCTAssertEqual(restoreEvents, [.dismissed])
+        let restore = ScreenRestoreOutcome(status: .success, activeEntitlementKeys: [])
+        XCTAssertEqual(restoreEvents, [.dismissed, .restore(restore)])
+        XCTAssertEqual(globalEvents, restoreEvents)
+        XCTAssertEqual(restores, [restore])
+        XCTAssertNil(restoreSession.onEvent)
+        XCTAssertNil(restoreSession.globalEventHandler)
+        XCTAssertNil(restoreSession.onRestoreOutcome)
     }
 
     func testSheetOnlyEntryAndCoveredToUncoveredImpressionTiming() async throws {

@@ -391,6 +391,7 @@ final class UIPluginRouter: Sendable {
                 name: context.name,
                 screenId: context.screenId,
                 params: params,
+                answers: context.answers,
                 payload: payloadJSON
             )
             guard let eventJSON = UIPluginCoder.encodeJSONString(event) else {

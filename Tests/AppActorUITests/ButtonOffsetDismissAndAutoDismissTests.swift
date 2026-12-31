@@ -140,6 +140,10 @@ final class ButtonOffsetDismissAndAutoDismissTests: XCTestCase {
             purchaseResult: { .success(customerInfo: activeInfo, purchaseInfo: tx) },
             onEvent: { successEvents.append($0) }
         )
+        successSession.setChoiceSelection("goal", values: ["learn"])
+        successSession.dismissPresenter = {
+            XCTAssertEqual(successEvents.last, .answersCollected(["goal": "learn"]))
+        }
         await successSession.performPurchase(actionDict: ["type": .string("purchase"), "package": .string("annual")])
         XCTAssertTrue(successSession.isDismissed)
         XCTAssertEqual(successEvents, [
@@ -147,6 +151,7 @@ final class ButtonOffsetDismissAndAutoDismissTests: XCTestCase {
                 status: .success, packageKey: "annual", productId: "prod_annual",
                 transactionId: "tx_1", activeEntitlementKeys: ["pro"]
             )),
+            .answersCollected(["goal": "learn"]),
             .dismissed
         ])
 
