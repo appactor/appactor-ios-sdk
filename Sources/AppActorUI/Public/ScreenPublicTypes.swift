@@ -27,52 +27,80 @@ public enum ScreenError: Error, Sendable, Equatable {
     case failed(String)
 }
 
-/// Distinct purchase outcomes surfaced by `AppActorUI` after store checkout completes or exits.
-public enum ScreenPurchaseOutcome: Sendable, Equatable {
-    /// Store checkout succeeded and server confirmation completed.
-    case success(packageKey: String?, transactionId: String?)
-    /// Store checkout succeeded locally and receipt verification is queued for retry.
-    case queued(packageKey: String?, transactionId: String?)
-    /// Store checkout is awaiting external approval (such as Ask to Buy).
-    case pending(packageKey: String?)
-    /// The customer cancelled checkout.
-    case cancelled(packageKey: String?)
-    /// Checkout failed with the given error message.
-    case failed(packageKey: String?, message: String)
-
-    /// Short string label identifying the outcome case.
-    public var label: String {
-        switch self {
-        case .success: return "success"
-        case .queued: return "queued"
-        case .pending: return "pending"
-        case .cancelled: return "cancelled"
-        case .failed: return "failed"
-        }
+/// The result of a screen-initiated checkout.
+public struct ScreenPurchaseOutcome: Sendable, Equatable {
+    public enum Status: String, Sendable, Equatable {
+        /// The server confirmed the purchase.
+        case success
+        /// Store checkout completed and receipt verification is queued for retry.
+        case queued
+        /// Checkout is awaiting external approval, such as Ask to Buy.
+        case pending
+        case cancelled
+        case failed
     }
 
-    /// `true` only when the purchase is confirmed (`.success`).
-    public var isConfirmedSuccess: Bool {
-        if case .success = self { return true }
-        return false
-    }
+    public let status: Status
+    public let packageKey: String?
+    /// Store product identifier, when known, even if checkout did not complete.
+    public let productId: String?
+    public let transactionId: String?
+    /// Sorted active keys. An empty array means no active entitlements, and nil means no snapshot.
+    public let activeEntitlementKeys: [String]?
+    public let code: String?
+    public let message: String?
 
-    var packageKeySuffix: String {
-        switch self {
-        case .success(let key, _), .queued(let key, _), .pending(let key), .cancelled(let key), .failed(let key, _):
-            return key.map { " (\($0))" } ?? ""
+    public init(
+        status: Status,
+        packageKey: String?,
+        productId: String?,
+        transactionId: String? = nil,
+        activeEntitlementKeys: Set<String>? = nil,
+        code: String? = nil,
+        message: String? = nil
+    ) {
+        self.status = status
+        self.packageKey = packageKey
+        self.productId = productId
+        self.code = status == .failed ? code : nil
+        self.message = status == .failed ? message : nil
+        switch status {
+        case .success, .queued:
+            self.transactionId = transactionId
+            self.activeEntitlementKeys = activeEntitlementKeys?.sorted() ?? (status == .success ? [] : nil)
+        case .pending, .cancelled, .failed:
+            self.transactionId = nil
+            self.activeEntitlementKeys = nil
         }
     }
 }
 
-/// Distinct restore outcomes surfaced by `AppActorUI`.
-public enum ScreenRestoreOutcome: Sendable, Equatable {
-    /// Restore completed with the reported number of active entitlements.
-    case success(activeEntitlementCount: Int)
-    /// The customer cancelled the restore flow.
-    case cancelled
-    /// Restore failed with the given error message.
-    case failed(message: String)
+/// The result of a screen-initiated restore.
+public struct ScreenRestoreOutcome: Sendable, Equatable {
+    public enum Status: String, Sendable, Equatable {
+        case success
+        case cancelled
+        case failed
+    }
+
+    public let status: Status
+    /// Sorted active keys on success, including an empty array when no entitlements are active.
+    public let activeEntitlementKeys: [String]?
+    public var activeEntitlementCount: Int? { activeEntitlementKeys?.count }
+    public let code: String?
+    public let message: String?
+
+    public init(
+        status: Status,
+        activeEntitlementKeys: Set<String>? = nil,
+        code: String? = nil,
+        message: String? = nil
+    ) {
+        self.status = status
+        self.activeEntitlementKeys = status == .success ? (activeEntitlementKeys ?? []).sorted() : nil
+        self.code = status == .failed ? code : nil
+        self.message = status == .failed ? message : nil
+    }
 }
 
 /// Typed lifecycle, commerce, and action events delivered on the main actor via `onEvent`.

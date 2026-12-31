@@ -623,19 +623,7 @@ struct RecoverPresentationResponse: Encodable {
 
 struct ScreenEventPayload: Encodable {
     let presentationId: String
-    let type: String
-    let outcome: String?
-    let packageKey: String?
-    let productId: String?
-    let transactionId: String?
-    let activeEntitlementCount: Int?
-    let activeEntitlementKeys: [String]?
-    let code: String?
-    let name: String?
-    let payload: String?
-    let value: String?
-    let message: String?
-    let flowId: String?
+    let event: ScreenEvent
 
     enum CodingKeys: String, CodingKey {
         case presentationId = "presentation_id"
@@ -654,199 +642,49 @@ struct ScreenEventPayload: Encodable {
         case flowId = "flow_id"
     }
 
-    init(presentationId: String, event: ScreenEvent) {
-        self.presentationId = presentationId
-        self.productId = nil
-        self.activeEntitlementKeys = nil
-        self.code = nil
-        switch event {
-        case .presented:
-            self.type = "presented"
-            self.outcome = nil
-            self.packageKey = nil
-            self.transactionId = nil
-            self.activeEntitlementCount = nil
-            self.name = nil
-            self.payload = nil
-            self.value = nil
-            self.message = nil
-            self.flowId = nil
-        case .dismissed:
-            self.type = "dismissed"
-            self.outcome = nil
-            self.packageKey = nil
-            self.transactionId = nil
-            self.activeEntitlementCount = nil
-            self.name = nil
-            self.payload = nil
-            self.value = nil
-            self.message = nil
-            self.flowId = nil
-        case .purchase(let purchaseOutcome):
-            self.type = "purchase"
-            self.activeEntitlementCount = nil
-            self.name = nil
-            self.payload = nil
-            self.value = nil
-            self.flowId = nil
-            switch purchaseOutcome {
-            case .success(let packageKey, let transactionId):
-                self.outcome = "success"
-                self.packageKey = packageKey
-                self.transactionId = transactionId
-                self.message = nil
-            case .queued(let packageKey, let transactionId):
-                self.outcome = "queued"
-                self.packageKey = packageKey
-                self.transactionId = transactionId
-                self.message = nil
-            case .pending(let packageKey):
-                self.outcome = "pending"
-                self.packageKey = packageKey
-                self.transactionId = nil
-                self.message = nil
-            case .cancelled(let packageKey):
-                self.outcome = "cancelled"
-                self.packageKey = packageKey
-                self.transactionId = nil
-                self.message = nil
-            case .failed(let packageKey, let message):
-                self.outcome = "failed"
-                self.packageKey = packageKey
-                self.transactionId = nil
-                self.message = message
-            }
-        case .restore(let restoreOutcome):
-            self.type = "restore"
-            self.packageKey = nil
-            self.transactionId = nil
-            self.name = nil
-            self.payload = nil
-            self.value = nil
-            self.flowId = nil
-            switch restoreOutcome {
-            case .success(let count):
-                self.outcome = "success"
-                self.activeEntitlementCount = count
-                self.message = nil
-            case .cancelled:
-                self.outcome = "cancelled"
-                self.activeEntitlementCount = nil
-                self.message = nil
-            case .failed(let message):
-                self.outcome = "failed"
-                self.activeEntitlementCount = nil
-                self.message = message
-            }
-        case .customAction(let name, let payload):
-            self.type = "custom_action"
-            self.outcome = nil
-            self.packageKey = nil
-            self.transactionId = nil
-            self.activeEntitlementCount = nil
-            self.name = name
-            self.payload = payload
-            self.value = nil
-            self.message = nil
-            self.flowId = nil
-        case .customActionCompleted(let name, let value):
-            self.type = "custom_action_completed"
-            self.outcome = nil
-            self.packageKey = nil
-            self.transactionId = nil
-            self.activeEntitlementCount = nil
-            self.name = name
-            self.payload = nil
-            self.value = value
-            self.message = nil
-            self.flowId = nil
-        case .customActionFailed(let name, let message):
-            self.type = "custom_action_failed"
-            self.outcome = nil
-            self.packageKey = nil
-            self.transactionId = nil
-            self.activeEntitlementCount = nil
-            self.name = name
-            self.payload = nil
-            self.value = nil
-            self.message = message
-            self.flowId = nil
-        case .flowRequested(let flowId):
-            self.type = "flow_requested"
-            self.outcome = nil
-            self.packageKey = nil
-            self.transactionId = nil
-            self.activeEntitlementCount = nil
-            self.name = nil
-            self.payload = nil
-            self.value = nil
-            self.message = nil
-            self.flowId = flowId
-        case .offerCodeRedemptionRequested:
-            self.type = "offer_code_redemption_requested"
-            self.outcome = nil
-            self.packageKey = nil
-            self.transactionId = nil
-            self.activeEntitlementCount = nil
-            self.name = nil
-            self.payload = nil
-            self.value = nil
-            self.message = nil
-            self.flowId = nil
-        case .manageSubscriptionsRequested:
-            self.type = "manage_subscriptions_requested"
-            self.outcome = nil
-            self.packageKey = nil
-            self.transactionId = nil
-            self.activeEntitlementCount = nil
-            self.name = nil
-            self.payload = nil
-            self.value = nil
-            self.message = nil
-            self.flowId = nil
-        }
-    }
-
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(presentationId, forKey: .presentationId)
-        try container.encode(type, forKey: .type)
-        switch type {
-        case "purchase":
-            try encodeOptional(outcome, forKey: .outcome, in: &container)
-            try encodeOptional(packageKey, forKey: .packageKey, in: &container)
-            try encodeOptional(productId, forKey: .productId, in: &container)
-            try encodeOptional(transactionId, forKey: .transactionId, in: &container)
-            try encodeOptional(activeEntitlementKeys, forKey: .activeEntitlementKeys, in: &container)
-            try encodeOptional(code, forKey: .code, in: &container)
-            try encodeOptional(message, forKey: .message, in: &container)
-        case "restore":
-            try encodeOptional(outcome, forKey: .outcome, in: &container)
-            try encodeOptional(activeEntitlementCount, forKey: .activeEntitlementCount, in: &container)
-            try encodeOptional(activeEntitlementKeys, forKey: .activeEntitlementKeys, in: &container)
-            try encodeOptional(message, forKey: .message, in: &container)
-        default:
-            try container.encodeIfPresent(outcome, forKey: .outcome)
-            try container.encodeIfPresent(packageKey, forKey: .packageKey)
-            try container.encodeIfPresent(transactionId, forKey: .transactionId)
-            try container.encodeIfPresent(activeEntitlementCount, forKey: .activeEntitlementCount)
-            try container.encodeIfPresent(name, forKey: .name)
+        switch event {
+        case .presented:
+            try container.encode("presented", forKey: .type)
+        case .dismissed:
+            try container.encode("dismissed", forKey: .type)
+        case .purchase(let purchase):
+            try container.encode("purchase", forKey: .type)
+            try container.encode(purchase.status.rawValue, forKey: .outcome)
+            try container.encode(purchase.packageKey, forKey: .packageKey)
+            try container.encode(purchase.productId, forKey: .productId)
+            try container.encode(purchase.transactionId, forKey: .transactionId)
+            try container.encode(purchase.activeEntitlementKeys, forKey: .activeEntitlementKeys)
+            try container.encode(purchase.code, forKey: .code)
+            try container.encode(purchase.message, forKey: .message)
+        case .restore(let restore):
+            try container.encode("restore", forKey: .type)
+            try container.encode(restore.status.rawValue, forKey: .outcome)
+            try container.encode(restore.activeEntitlementCount, forKey: .activeEntitlementCount)
+            try container.encode(restore.activeEntitlementKeys, forKey: .activeEntitlementKeys)
+            try container.encode(restore.code, forKey: .code)
+            try container.encode(restore.message, forKey: .message)
+        case .customAction(let name, let payload):
+            try container.encode("custom_action", forKey: .type)
+            try container.encode(name, forKey: .name)
             try container.encodeIfPresent(payload, forKey: .payload)
+        case .customActionCompleted(let name, let value):
+            try container.encode("custom_action_completed", forKey: .type)
+            try container.encode(name, forKey: .name)
             try container.encodeIfPresent(value, forKey: .value)
+        case .customActionFailed(let name, let message):
+            try container.encode("custom_action_failed", forKey: .type)
+            try container.encode(name, forKey: .name)
             try container.encodeIfPresent(message, forKey: .message)
-            try container.encodeIfPresent(flowId, forKey: .flowId)
-        }
-    }
-
-    private func encodeOptional<T: Encodable>(
-        _ value: T?,
-        forKey key: CodingKeys,
-        in container: inout KeyedEncodingContainer<CodingKeys>
-    ) throws {
-        if let value {
-            try container.encode(value, forKey: key)
-        } else {
-            try container.encodeNil(forKey: key)
+        case .flowRequested(let flowId):
+            try container.encode("flow_requested", forKey: .type)
+            try container.encode(flowId, forKey: .flowId)
+        case .offerCodeRedemptionRequested:
+            try container.encode("offer_code_redemption_requested", forKey: .type)
+        case .manageSubscriptionsRequested:
+            try container.encode("manage_subscriptions_requested", forKey: .type)
         }
     }
 }

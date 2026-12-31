@@ -1,4 +1,5 @@
 import XCTest
+import enum StoreKit.StoreKitError
 import CryptoKit
 import os
 import zlib
@@ -495,7 +496,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         await session.performPurchase(actionDict: ["type": .string("purchase"), "package": .string("annual")])
         XCTAssertNil(session.pendingPriceChangeConfirmation)
         XCTAssertEqual(purchaseCalls, 1)
-        XCTAssertEqual(session.lastPurchaseOutcome, .success(packageKey: "annual", transactionId: nil))
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(status: .success, packageKey: "annual", productId: "prod_annual", activeEntitlementKeys: []))
 
         // 2) Same package.id, different price -> blocks purchase until user confirms; cancel aborts.
         liveTerms = AppActorScreenPackageTerms(
@@ -511,7 +512,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertEqual(purchaseCalls, 1)
         session.cancelPendingPriceChange()
         XCTAssertEqual(purchaseCalls, 1)
-        XCTAssertEqual(session.lastPurchaseOutcome, .cancelled(packageKey: "annual"))
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(status: .cancelled, packageKey: "annual", productId: "prod_annual"))
 
         // 3) Same package.id, different currency -> blocks purchase; confirm executes once.
         liveTerms = AppActorScreenPackageTerms(
@@ -527,7 +528,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertEqual(purchaseCalls, 1)
         await session.confirmPendingPriceChange()
         XCTAssertEqual(purchaseCalls, 2)
-        XCTAssertEqual(session.lastPurchaseOutcome, .success(packageKey: "annual", transactionId: nil))
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(status: .success, packageKey: "annual", productId: "prod_annual", activeEntitlementKeys: []))
 
         // 4) Same package.id/price/currency, lost intro trial eligibility -> blocks purchase until confirmed.
         liveTerms = AppActorScreenPackageTerms(
@@ -641,27 +642,95 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             .completed
         )
 
-        let info = Self.emptyCustomerInfo()
-        let tx = AppActorPurchaseInfo(
-            store: .appStore,
-            productId: "prod_annual",
-            transactionId: "tx-1",
-            originalTransactionId: "otx-1",
-            purchaseDate: Date(timeIntervalSince1970: 1_700_000_000),
-            isSandbox: true,
-            quantity: 1
+        let info = Self.emptyCustomerInfo(activeEntitlements: ["pro", "ads"])
+        let tx = AppActorPurchaseInfo(store: .appStore, productId: "store_sku", transactionId: "tx-1")
+        func map(_ result: AppActorPurchaseResult) -> ScreenPurchaseOutcome {
+            ScreenCheckoutClient.mapPurchaseResult(result, packageKey: "annual", productId: "fallback")
+        }
+
+        let success = map(.success(customerInfo: info, purchaseInfo: tx))
+        let queued = map(.queued(customerInfo: info, purchaseInfo: tx))
+        XCTAssertEqual(success.status, .success)
+        XCTAssertEqual(queued.status, .queued)
+        for outcome in [success, queued] {
+            XCTAssertEqual(outcome.packageKey, "annual")
+            XCTAssertEqual(outcome.productId, "store_sku")
+            XCTAssertEqual(outcome.transactionId, "tx-1")
+            XCTAssertEqual(outcome.activeEntitlementKeys, ["ads", "pro"])
+        }
+        let empty = Self.emptyCustomerInfo()
+        XCTAssertEqual(map(.success(customerInfo: empty, purchaseInfo: nil)).activeEntitlementKeys, [])
+        XCTAssertEqual(map(.queued(customerInfo: empty, purchaseInfo: nil)).activeEntitlementKeys, [])
+        let unverified = map(.queued(customerInfo: nil, purchaseInfo: tx))
+        XCTAssertNil(unverified.activeEntitlementKeys)
+        XCTAssertEqual(unverified.transactionId, "tx-1")
+        XCTAssertEqual(map(.queued(customerInfo: nil, purchaseInfo: nil)).productId, "fallback")
+
+        let failed = ScreenCheckoutClient.mapPurchaseError(
+            AppActorError.validationError("declined"), packageKey: "annual", productId: "fallback"
         )
-        let outcomes: [ScreenPurchaseOutcome] = [
-            ScreenCheckoutClient.mapPurchaseResult(.success(customerInfo: info, purchaseInfo: tx), packageKey: "annual"),
-            ScreenCheckoutClient.mapPurchaseResult(.queued(customerInfo: nil, purchaseInfo: tx), packageKey: "annual"),
-            ScreenCheckoutClient.mapPurchaseResult(.pending, packageKey: "annual"),
-            ScreenCheckoutClient.mapPurchaseResult(.cancelled, packageKey: "annual"),
-            ScreenCheckoutClient.mapPurchaseError(NSError(domain: "test", code: 42), packageKey: "annual")
-        ]
-        XCTAssertEqual(outcomes.map(\.label), ["success", "queued", "pending", "cancelled", "failed"])
-        XCTAssertEqual(Set(outcomes.map(\.label)).count, 5)
-        XCTAssertTrue(outcomes[0].isConfirmedSuccess)
-        XCTAssertTrue(outcomes.dropFirst().allSatisfy { !$0.isConfirmedSuccess })
+        XCTAssertEqual(failed.code, "VALIDATION_ERROR")
+        XCTAssertEqual(failed.message, "declined")
+        let incomplete = [map(.pending), map(.cancelled), failed]
+        XCTAssertEqual(incomplete.map(\.status), [.pending, .cancelled, .failed])
+        for outcome in incomplete {
+            XCTAssertEqual(outcome.packageKey, "annual")
+            XCTAssertEqual(outcome.productId, "fallback")
+            XCTAssertNil(outcome.transactionId)
+            XCTAssertNil(outcome.activeEntitlementKeys)
+        }
+    }
+
+    func testNetworkErrorUsesBridgeCodeForPurchaseAndRestore() {
+        let error = AppActorError.networkError(URLError(.notConnectedToInternet))
+        let purchase = ScreenCheckoutClient.mapPurchaseError(error, packageKey: "annual", productId: "store_sku")
+        XCTAssertEqual(purchase.code, AppActorBridgeError.CODE_NETWORK)
+        XCTAssertEqual(ScreenCheckoutClient.mapRestoreError(error).code, AppActorBridgeError.CODE_NETWORK)
+    }
+
+    func testRestoreErrorsDistinguishCancellationsFromFailures() {
+        for error in [CancellationError(), StoreKitError.userCancelled] as [Error] {
+            XCTAssertEqual(ScreenCheckoutClient.mapRestoreError(error), .init(status: .cancelled))
+        }
+        let failed = ScreenCheckoutClient.mapRestoreError(AppActorError.validationError("invalid"))
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.code, "VALIDATION_ERROR")
+        XCTAssertEqual(failed.message, "invalid")
+        XCTAssertNil(failed.activeEntitlementKeys)
+        XCTAssertNil(failed.activeEntitlementCount)
+    }
+
+    @MainActor
+    func testPurchaseFailurePreservesProductBeforeAndAfterRevalidation() async throws {
+        let pkg = Self.makePackage(
+            id: "pkg", lookupKey: "annual", price: 10, displayPrice: "$10", currencyCode: "USD"
+        )
+        let terms = AppActorScreenPackageTerms(
+            storeProductId: "live_sku", price: 10, displayPrice: "$10", currencyCode: "USD"
+        )
+        var failFetch = true
+        let client = ScreenCheckoutClient(
+            resolvePackage: { _, _ in pkg },
+            fetchFreshTerms: { package in
+                if failFetch { throw AppActorError.validationError("fetch") }
+                return ScreenFreshCheckoutPayload(package: package, terms: terms)
+            },
+            executePurchase: { _, _ in throw AppActorError.receiptPostFailed("receipt") },
+            restorePurchases: { Self.emptyCustomerInfo() }
+        )
+        let session = try ScreenPresentationSession(flow: Self.makeFlow(), checkoutClient: client)
+        session.recordDisplayedPackageTerms(packageKey: "annual", terms: terms)
+        await session.performPurchase(actionDict: ["package": .string("annual")])
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(
+            status: .failed, packageKey: "annual", productId: "prod_annual",
+            code: "VALIDATION_ERROR", message: "fetch"
+        ))
+        failFetch = false
+        await session.performPurchase(actionDict: ["package": .string("annual")])
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(
+            status: .failed, packageKey: "annual", productId: "live_sku",
+            code: "RECEIPT_POST_FAILED", message: "receipt"
+        ))
     }
 
     // MARK: - 5. Immutable ScreenContext, Preview Stripping & Restore
@@ -692,7 +761,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             },
             restorePurchases: {
                 restoreCalls += 1
-                return Self.emptyCustomerInfo(activeEntitlements: ["pro"])
+                return Self.emptyCustomerInfo(activeEntitlements: ["pro", "ads"])
             }
         )
         let prodSession = try ScreenPresentationSession(
@@ -739,7 +808,9 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         // Restore calls restorePurchases() cleanly.
         await prodSession.dispatchAction(.object(["type": .string("restore")]), sourceNodeId: "btn-restore")
         XCTAssertEqual(restoreCalls, 1)
-        XCTAssertEqual(prodSession.lastRestoreOutcome, .success(activeEntitlementCount: 1))
+        XCTAssertEqual(prodSession.lastRestoreOutcome?.status, .success)
+        XCTAssertEqual(prodSession.lastRestoreOutcome?.activeEntitlementKeys, ["ads", "pro"])
+        XCTAssertEqual(prodSession.lastRestoreOutcome?.activeEntitlementCount, 2)
         await prodSession.dismiss()
     }
 
@@ -960,9 +1031,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertNil(hiddenSession.selectedPackage)
         await hiddenSession.dispatchAction(.object(["type": .string("purchase")]))
         XCTAssertEqual(purchasedKeys, ["standard"])
-        if case .failed = hiddenSession.lastPurchaseOutcome {} else {
-            XCTFail("Expected failed outcome when no visible eligible package exists, got \(String(describing: hiddenSession.lastPurchaseOutcome))")
-        }
+        XCTAssertEqual(hiddenSession.lastPurchaseOutcome?.status, .failed)
 
         // Case C: Active tab has only hidden package; inactive tab holds visible package -> nil until tab switch.
         let tabsNode = ScreenNode(type: "Tabs", id: "plans", children: [
@@ -2409,7 +2478,9 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
 
         await session.performRestore()
 
-        XCTAssertEqual(session.lastRestoreOutcome, .success(activeEntitlementCount: 0))
+        XCTAssertEqual(session.lastRestoreOutcome?.status, .success)
+        XCTAssertEqual(session.lastRestoreOutcome?.activeEntitlementKeys, [])
+        XCTAssertEqual(session.lastRestoreOutcome?.activeEntitlementCount, 0)
         XCTAssertEqual(refreshCalls, 1)
         XCTAssertEqual(session.resolvePackageSummary(offering: nil, key: "annual")?.hasIntroOffer, true)
     }
