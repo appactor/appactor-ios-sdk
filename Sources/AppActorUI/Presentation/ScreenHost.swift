@@ -87,9 +87,19 @@ private struct ScreenSessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.screenIsUIKitHosted) private var isUIKitHosted
 
+    @ViewBuilder
+    private var flow: some View {
+        let content = ScreenFlowView(session: session)
+        if isUIKitHosted {
+            // Even interactiveDismissDisabled(false) can override the controller's isModalInPresentation.
+            content
+        } else {
+            content.interactiveDismissDisabled(session.isStoreActionInFlight)
+        }
+    }
+
     var body: some View {
-        ScreenFlowView(session: session)
-            .interactiveDismissDisabled(session.isStoreActionInFlight)
+        flow
             .environment(\.layoutDirection, session.layoutDirection)
             .modifier(ScreenPriceChangeAlertModifier(session: session, isActive: !session.hasNestedSheet))
             #if os(iOS) && canImport(UIKit)

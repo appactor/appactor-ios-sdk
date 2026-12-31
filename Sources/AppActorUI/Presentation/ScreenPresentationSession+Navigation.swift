@@ -113,9 +113,7 @@ extension ScreenPresentationSession {
         }
 
         let nextScreenId = NavigationStateMachine.activeScreenOf(result.state)
-        if (actionType == "navigate" || actionType == "openSheet"),
-           let previousScreen,
-           previousScreenId != nextScreenId || result.dismissedFlow {
+        if let previousScreen, previousScreenId != nextScreenId {
             persistActiveScreenDefaults(for: previousScreen)
         }
 

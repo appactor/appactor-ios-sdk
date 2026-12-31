@@ -25,6 +25,32 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
     // MARK: - 1. Custom Actions, Post-Action Navigation & OAuth
 
     @MainActor
+    func testCollectedAnswersIncludeVisitedAndActiveDefaultsUntilOverridden() async throws {
+        let plan = ScreenNode(type: "ChoiceGroup", children: [
+            ScreenNode(type: "Choice", properties: ["value": .string("pro"), "selectedByDefault": .bool(true)])
+        ], properties: ["name": .string("plan"), "select": .string("one")])
+        let preferences = ScreenNode(type: "Column", children: [
+            ScreenNode(type: "Switch", properties: ["name": .string("alerts"), "defaultValue": .bool(true)]),
+            ScreenNode(type: "Slider", properties: ["name": .string("score"), "defaultValue": .int(7), "step": .int(5)]),
+            ScreenNode(type: "Picker", properties: [
+                "name": .string("language"), "defaultValue": .string("tr"),
+                "options": .array([.object(["value": .string("tr"), "label": .string("Türkçe")])])
+            ])
+        ])
+        let session = try ScreenPresentationSession(flow: Self.makeFlow(screens: [
+            ResolvedScreen(id: "home", body: ScreenBodySection(child: plan)),
+            ResolvedScreen(id: "settings", body: ScreenBodySection(child: preferences))
+        ]))
+        XCTAssertEqual(session.collectedAnswers, ["plan": "pro"])
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("settings")])
+        XCTAssertEqual(session.collectedAnswers, ["plan": "pro", "alerts": true, "score": 5, "language": "tr"])
+        session.setSwitchValue(name: "alerts", stateVar: nil, value: false)
+        XCTAssertEqual(session.collectedAnswers["alerts"], false)
+        await session.handleNavigationAction(["type": .string("back")])
+        XCTAssertEqual(session.collectedAnswers, ["plan": "pro", "alerts": false, "score": 5, "language": "tr"])
+    }
+
+    @MainActor
     func testNamedAnswersReachCustomActionAndDismissalOnceWithoutTelemetry() async throws {
         let queue = makeOfflineQueue()
         let session = try await makeFunnelSession(queue: queue)

@@ -893,7 +893,8 @@ extension ScreenPresentationSession {
     }
 
     var collectedAnswers: [String: AppActorAttributeValue] {
-        storedAnswerSnapshot(includesKeys: []).compactMapValues { value in
+        let defaults = activeScreen.map(displayedDefaultRouteAnswers(for:)) ?? [:]
+        return storedAnswerSnapshot(includesKeys: [], defaults: defaults).compactMapValues { value in
             switch value {
             case .string(let text) where text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
                 return nil
@@ -905,8 +906,19 @@ extension ScreenPresentationSession {
         }
     }
 
-    private func storedAnswerSnapshot(includesKeys: Set<String>) -> [String: JSONValue] {
-        let snapshots = stateStore.answerSnapshots()
+    private func storedAnswerSnapshot(
+        includesKeys: Set<String>,
+        defaults: [String: RouteAnswer] = [:]
+    ) -> [String: JSONValue] {
+        var snapshots = stateStore.answerSnapshots()
+        for (name, value) in defaults {
+            switch value {
+            case .choice(let values): snapshots.choices[name] = values
+            case .boolean(let flag): snapshots.switches[name] = flag
+            case .number(let number): snapshots.sliders[name] = number
+            case .field(let text): snapshots.textFields[name] = text
+            }
+        }
         var answer: [String: JSONValue] = [:]
 
         for (name, val) in snapshots.switches {

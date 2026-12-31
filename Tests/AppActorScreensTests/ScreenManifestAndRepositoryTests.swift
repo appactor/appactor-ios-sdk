@@ -1215,7 +1215,7 @@ final class ScreenManifestAndRepositoryTests: XCTestCase {
         XCTAssertEqual(hits.value, 2)
     }
 
-    func testBackgroundRefreshSkipsIncompatibleAndMissingPacksButPromotesReadyScreen() async throws {
+    func testBackgroundRefreshSkipsIncompatibleEntriesButKeepsActiveManifestOnCDNFailure() async throws {
         let dir = ScreensTestCrypto.makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (session, id) = MockURLProtocol.makeSession()
@@ -1227,35 +1227,40 @@ final class ScreenManifestAndRepositoryTests: XCTestCase {
         let missing = ScreensTestCrypto.makeArtifact(language: "en-US", json: Data("[]".utf8))
         let entries = [
             "ready": ScreensTestCrypto.makeEntry(artifacts: ["en-US": ready.artifact]),
-            "missing": ScreensTestCrypto.makeEntry(revisionId: "missing", artifacts: ["en-US": missing.artifact]),
             "future": ScreensTestCrypto.makeEntry(revisionId: "future", minSdkVersion: "99.0.0", artifacts: [:]),
             "unsupported": ScreensTestCrypto.makeEntry(revisionId: "cap", capabilities: ["future@9"], artifacts: [:])
         ]
-        let body = try encodeManifestBody(.init(schemaVersion: 1, environment: .production, generation: 2,
+        let readyBody = try encodeManifestBody(.init(schemaVersion: 1, environment: .production, generation: 2,
             packBaseUrl: "https://cdn.appactor.test", blockedRevisionIds: [], entries: entries, placements: []))
+        let nextEntry = ScreensTestCrypto.makeEntry(revisionId: "next", artifacts: ["en-US": missing.artifact])
+        let nextBody = try encodeManifestBody(.init(schemaVersion: 1, environment: .production, generation: 3,
+            packBaseUrl: "https://cdn.appactor.test", blockedRevisionIds: [], entries: ["ready": nextEntry], placements: []))
+        let manifestHits = AtomicCounter()
         let missingHits = AtomicCounter()
         MockURLProtocol.register(sessionID: id) { request in
             let path = request.url!.path
             if path == self.manifestPath {
+                let body = manifestHits.increment() == 1 ? readyBody : nextBody
                 let headers = ScreensTestCrypto.signCatalog(privateKey: key, apiKey: self.apiKey,
                     target: path, body: body, signedAt: now, expiresAt: now + 600)
                 return (200, headers, [body], 0)
             }
             if path.hasSuffix(ready.artifact.r2Key) { return (200, [:], [ready.gzipData], 0) }
             _ = missingHits.increment()
-            return (404, [:], [], 0)
+            return (503, [:], [], 0)
         }
         let config = ScreensTestCrypto.makeConfigSnapshot()
         let repo = ScreenRepository(configurationProvider: { config }, session: session, storageBaseDirectory: dir,
                                     v1PublicKey: key.publicKey, keyring: [keyId: key.publicKey], nowProvider: { Double(now) })
-        await repo.triggerBackgroundRefresh(environment: .production, capturedConfig: config, preferredLocales: ["en-US"])
-        for _ in 0..<100 {
-            if await repo.currentManifest(environment: .production) != nil { break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await repo.triggerBackgroundRefresh(environment: .production, capturedConfig: config, preferredLocales: ["en-US"]).value
         let active = await repo.currentManifest(environment: .production)
         XCTAssertEqual(active?.manifest.generation, 2)
+        XCTAssertEqual(missingHits.value, 0)
+
+        await repo.triggerBackgroundRefresh(environment: .production, capturedConfig: config, preferredLocales: ["en-US"]).value
+        let retained = await repo.currentManifest(environment: .production)
         XCTAssertEqual(missingHits.value, 1)
+        XCTAssertEqual(retained, active)
         let pack = try await repo.loadExactPack(for: entries["ready"]!, packBaseUrl: nil,
                                                 environment: .production, preferredLocales: ["en-US"]).get()
         XCTAssertEqual(pack.source, .cache)

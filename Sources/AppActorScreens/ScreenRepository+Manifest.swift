@@ -2,11 +2,12 @@ import Foundation
 @_spi(AppActorScreens) import AppActor
 
 extension ScreenRepository {
+    @discardableResult
     func triggerBackgroundRefresh(
         environment: ScreenEnvironment,
         capturedConfig: AppActorScreensConfigurationSnapshot,
         preferredLocales: [String]
-    ) {
+    ) -> Task<Void, Never> {
         let key = namespaceKey(apiKey: capturedConfig.apiKey, environment: environment)
         let deadlineInstant = ContinuousClock.now + .seconds(30)
         let task = getOrCreateManifestTask(
@@ -17,7 +18,7 @@ extension ScreenRepository {
             timeoutInterval: 30,
             verifyEntryPacks: true
         )
-        Task { [weak self] in
+        return Task { [weak self] in
             guard let self else { return }
             guard let outcome = try? await task.value else { return }
             _ = try? await self.ensureManifestEntryPacksVerified(
@@ -28,7 +29,7 @@ extension ScreenRepository {
                 preferredLocales: preferredLocales,
                 capturedConfig: capturedConfig,
                 deadlineInstant: deadlineInstant,
-                bestEffort: true
+                skipIncompatible: true
             )
         }
     }
@@ -331,7 +332,7 @@ extension ScreenRepository {
         preferredLocales: [String],
         capturedConfig: AppActorScreensConfigurationSnapshot,
         deadlineInstant: ContinuousClock.Instant,
-        bestEffort: Bool = false
+        skipIncompatible: Bool = false
     ) async throws {
         try verifySessionUnchanged(captured: capturedConfig)
         guard isSequenceCurrent(key: key, fetchSeq: outcome.fetchSeq, signedAt: outcome.snapshot.signedAt) else {
@@ -346,6 +347,7 @@ extension ScreenRepository {
             environment: environment,
             additional: Set(outcome.snapshot.manifest.blockedRevisionIds)
         )
+        let downloader = makeDownloader()
         for entry in outcome.snapshot.manifest.entries.values {
             try verifySessionUnchanged(captured: capturedConfig)
             guard isSequenceCurrent(key: key, fetchSeq: outcome.fetchSeq, signedAt: outcome.snapshot.signedAt) else {
@@ -355,22 +357,26 @@ extension ScreenRepository {
                 continue
             }
             try Task.checkCancellation()
+            if skipIncompatible {
+                do {
+                    try downloader.validateEntryCompatibility(entry)
+                } catch {
+                    continue
+                }
+            }
             let remaining = Self.remainingSeconds(until: deadlineInstant)
-            if bestEffort && remaining <= 0 { break }
-            let result = await loadExactPack(
+            _ = try await loadExactPack(
                 for: entry,
                 packBaseUrl: outcome.snapshot.manifest.packBaseUrl,
                 environment: environment,
                 preferredLocales: preferredLocales,
                 blockedRevisionIds: blocked,
                 deadline: remaining
-            )
-            // Only an explicit full verification requires every pack to be present.
-            if !bestEffort { _ = try result.get() }
+            ).get()
         }
 
         try Task.checkCancellation()
-        if !bestEffort {
+        if !skipIncompatible {
             let postBlocked = await effectiveBlockedRevisions(
                 key: key,
                 apiKey: apiKey,
