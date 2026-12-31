@@ -102,7 +102,9 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     }
 
     var defaultRouter: DefaultScreenActionRouter?
-    private var isCommittingImpression: Bool = false
+    private(set) var impressionCommitTask: Task<Bool, Never>?
+    // Store success survives later attempts and wrapper-driven dismissal.
+    var storeDismissReason: ScreenDismissReason?
     private var didEmitPresented: Bool = false
     private var didInvokeOnDismissed: Bool = false
     private var activeDismissTask: Task<Void, Never>?
@@ -248,9 +250,10 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
         let shouldFinalize = didInitiateTerminalCleanup.withLock { !$0 }
         guard shouldFinalize, let prepared = preparedPresentation else { return }
         let committed = didCommitImpression.withLock { $0 }
+        let reason = storeDismissReason ?? .hostDismissed
         Task {
             if committed {
-                await prepared.dismiss()
+                await prepared.dismiss(reason: reason)
             } else {
                 await prepared.cancel()
             }
@@ -427,23 +430,21 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     func commitFirstVisibleFrame() async -> Bool {
         guard canCommitVisibleImpression,
               !hasCommittedImpression,
-              !isCommittingImpression else {
+              impressionCommitTask == nil else {
             return false
         }
-        isCommittingImpression = true
-        defer { isCommittingImpression = false }
 
         if let preparedPresentation {
-            didCommitImpression.withLock { $0 = true }
-            let committed = await preparedPresentation.commitFirstVisibleFrame()
-            if committed {
-                hasCommittedImpression = true
-                emitPresentedOnce()
-                return true
+            let stepId = activeScreen?.id
+            let commit = Task { await preparedPresentation.commitFirstVisibleFrame(stepId: stepId) }
+            impressionCommitTask = commit
+            let committed = await commit.value
+            impressionCommitTask = nil
+            guard committed else {
+                await cancelIfUnexposed()
+                return false
             }
-            isCommittingImpression = false
-            await cancelIfUnexposed()
-            return false
+            guard !isDismissed else { return true }
         }
 
         hasCommittedImpression = true
@@ -454,38 +455,23 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
 
     /// Dismisses the screen, or cancels it cleanly if it has not yet become visible.
     func dismissOrCancel() async {
-        if hasCommittedImpression {
-            await dismiss()
-        } else {
-            await cancelIfUnexposed()
-        }
+        await dismiss()
     }
 
-    /// Cancels presentation cleanly when closing or failing before the first visible frame commits.
+    /// Cancels without telemetry before exposure. An in-flight commit decides whether to dismiss.
     func cancelIfUnexposed() async {
-        if let activeDismissTask {
-            await activeDismissTask.value
-            return
-        }
-        guard !isDismissed else { return }
-        guard !hasCommittedImpression && !isCommittingImpression else {
-            await dismiss()
-            return
-        }
-        await beginTerminalDismissal(cancelOnly: true)
+        await dismiss()
     }
 
     /// Releases the presentation cleanly on terminal dismissal (guarded against duplicate calls).
-    func dismiss() async {
+    func dismiss(reason: ScreenDismissReason = .hostDismissed) async {
         if let activeDismissTask {
             await activeDismissTask.value
             return
         }
         guard !isDismissed else { return }
-        await beginTerminalDismissal(cancelOnly: false)
-    }
-
-    private func beginTerminalDismissal(cancelOnly: Bool) async {
+        let dismissal = storeDismissReason ?? reason
+        let pendingCommit = impressionCommitTask
         isDismissed = true
         didInitiateTerminalCleanup.withLock { $0 = true }
         let terminalCleanup = onTerminalCleanup
@@ -498,8 +484,9 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
         cancelPendingPriceChange()
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            if !cancelOnly && (self.hasCommittedImpression || self.isCommittingImpression) {
-                await self.preparedPresentation?.dismiss()
+            let committed = await pendingCommit?.value ?? self.hasCommittedImpression
+            if committed {
+                await self.preparedPresentation?.dismiss(reason: dismissal)
             } else {
                 await self.preparedPresentation?.cancel()
             }

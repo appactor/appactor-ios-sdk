@@ -186,24 +186,36 @@ public final class PreparedPresentation: Sendable {
     /// and invokes `onScreenShown` at most once. Returns `true` only on the first successful commit.
     @discardableResult
     public func commitFirstVisibleFrame() async -> Bool {
-        await coordinator.commitFirstVisibleFrame(presentationId: presentationId)
+        await commitFirstVisibleFrame(stepId: nil)
+    }
+
+    package func commitFirstVisibleFrame(stepId: String?) async -> Bool {
+        await coordinator.commitFirstVisibleFrame(presentationId: presentationId, stepId: stepId)
+    }
+
+    package func recordStepTransition(to stepId: String, kind: ScreenStepTransition) async {
+        await coordinator.recordStepTransition(presentationId: presentationId, to: stepId, kind: kind)
     }
 
     /// Releases the presentation lock (and any uncommitted reservation with zero exposure/stickiness).
     public func dismiss() async {
-        await coordinator.dismiss(presentationId: presentationId)
+        await dismiss(reason: .hostDismissed)
+    }
+
+    package func dismiss(reason: ScreenDismissReason) async {
+        await coordinator.releasePresentation(presentationId: presentationId, dismissal: reason)
     }
 
     /// Cancels presentation before commit (releasing reservation and lock with zero exposure/stickiness).
     /// No-op after `commitFirstVisibleFrame()` has started or succeeded (only `dismiss()` releases the lock).
     public func cancel() async {
-        await coordinator.cancel(presentationId: presentationId)
+        await coordinator.releasePresentation(presentationId: presentationId, dismissal: nil)
     }
 
     /// Returns an immutable, PII-free `AppActorScreenContext` snapshot for purchase attribution,
     /// or `nil` when `environment == .preview` so preview presentations never attribute purchases.
     @_spi(AppActorScreens)
-    public func screenContext(packageKey: String? = nil) -> AppActorScreenContext? {
+    public func screenContext(packageKey: String? = nil, stepId: String? = nil) -> AppActorScreenContext? {
         guard environment != .preview, environment.supportsCatalogManifest else {
             return nil
         }
@@ -217,8 +229,43 @@ public final class PreparedPresentation: Sendable {
             revisionId: revisionId,
             buildId: buildId,
             environment: environment.rawValue,
-            packageKey: packageKey
+            packageKey: packageKey,
+            stepId: stepId
         )
+    }
+}
+
+package enum ScreenStepTransition: Sendable {
+    case forward, openSheet, back, dismissSheet
+}
+
+private struct PresentationTelemetry {
+    let shown: ScreenTelemetryEvent
+    var current: ScreenStepVisit?
+    var underlying: ScreenStepVisit?
+
+    mutating func transition(to stepId: String, kind: ScreenStepTransition, at now: TimeInterval) -> [ScreenTelemetryEvent] {
+        guard current?.stepId != stepId else { return [] }
+        var events: [ScreenTelemetryEvent] = []
+        switch kind {
+        case .forward, .openSheet:
+            if let current {
+                events.append(shown.followUp(.completed(current), at: now))
+            }
+            underlying = kind == .openSheet ? current : nil
+        case .dismissSheet:
+            if let underlying, underlying.stepId == stepId {
+                current = underlying
+                self.underlying = nil
+                return []
+            }
+        case .back:
+            underlying = nil
+        }
+        let next = ScreenStepVisit(stepId: stepId)
+        current = next
+        events.append(shown.followUp(.viewed(next), at: now))
+        return events
     }
 }
 
@@ -234,13 +281,13 @@ public actor PresentationCoordinator {
         let apiKeySha256: String
         let capturedConfig: AppActorScreensConfigurationSnapshot
         var state: State
-        var dismissAfterCommit = false
+        var dismissAfterCommit: ScreenDismissReason?
 
         enum State {
             case preparing
             case ready(ReadyEntry)
             case committing(ReadyEntry)
-            case committed
+            case committed(PresentationTelemetry?)
         }
     }
 
@@ -514,7 +561,7 @@ public actor PresentationCoordinator {
 
     // MARK: - Presentation Lifecycle (Called by PreparedPresentation)
 
-    fileprivate func commitFirstVisibleFrame(presentationId: String) async -> Bool {
+    fileprivate func commitFirstVisibleFrame(presentationId: String, stepId: String?) async -> Bool {
         guard let current = active,
               current.presentationId == presentationId,
               case .ready(let entry) = current.state else {
@@ -623,50 +670,52 @@ public actor PresentationCoordinator {
             appUserId: entry.appUserId
         )
 
-        var shouldDismiss = false
-        if active?.presentationId == presentationId {
-            shouldDismiss = active?.dismissAfterCommit ?? false
-            if shouldDismiss {
-                clearActivePresentation(matching: presentationId)
-            } else {
-                active?.state = .committed
+        guard active?.presentationId == presentationId else { return false }
+        var telemetry: PresentationTelemetry?
+        if let telemetryQueue, let shown = ScreenTelemetryEvent(exposure: exposure) {
+            let visit = stepId.map { ScreenStepVisit(stepId: $0) }
+            var events = [shown]
+            if let visit {
+                events.append(shown.followUp(.viewed(visit), at: now))
+            }
+            if await telemetryQueue.enqueue(events) {
+                telemetry = PresentationTelemetry(shown: shown, current: visit)
             }
         }
-
-        if let telemetryQueue, exposure.environment.supportsCatalogManifest {
-            await telemetryQueue.enqueue(exposure)
-        }
+        guard active?.presentationId == presentationId else { return false }
+        active?.state = .committed(telemetry)
         onScreenShown?(exposure)
-        if shouldDismiss, let telemetryQueue, exposure.environment.supportsCatalogManifest {
-            Task.detached(priority: .utility) { [telemetryQueue] in
-                await telemetryQueue.handleScreenDismissed()
-            }
+        if let reason = active?.dismissAfterCommit {
+            await releasePresentation(presentationId: presentationId, dismissal: reason)
         }
         return true
     }
 
-    fileprivate func dismiss(presentationId: String) async {
-        await releasePresentation(presentationId: presentationId, allowAfterCommit: true)
+    fileprivate func recordStepTransition(presentationId: String, to stepId: String, kind: ScreenStepTransition) async {
+        guard let telemetryQueue, active?.presentationId == presentationId,
+              case .committed(var telemetry?) = active?.state else { return }
+        let events = telemetry.transition(to: stepId, kind: kind, at: nowProvider())
+        active?.state = .committed(telemetry)
+        if !events.isEmpty {
+            await telemetryQueue.enqueue(events)
+        }
     }
 
-    fileprivate func cancel(presentationId: String) async {
-        await releasePresentation(presentationId: presentationId, allowAfterCommit: false)
-    }
-
-    private func releasePresentation(presentationId: String, allowAfterCommit: Bool) async {
+    fileprivate func releasePresentation(presentationId: String, dismissal: ScreenDismissReason?) async {
         guard let current = active, current.presentationId == presentationId else {
             return
         }
         switch current.state {
         case .preparing:
             clearActivePresentation(matching: presentationId)
-        case .committed:
-            if allowAfterCommit {
-                clearActivePresentation(matching: presentationId)
-                if environment.supportsCatalogManifest, let telemetryQueue {
-                    Task.detached(priority: .utility) { [telemetryQueue] in
-                        await telemetryQueue.handleScreenDismissed()
-                    }
+        case .committed(let telemetry):
+            guard let dismissal else { return }
+            clearActivePresentation(matching: presentationId)
+            if let telemetry, let telemetryQueue {
+                let action = ScreenTelemetryEvent.Action.dismissed(dismissal, stepId: telemetry.current?.stepId)
+                await telemetryQueue.enqueue([telemetry.shown.followUp(action, at: nowProvider())])
+                Task.detached(priority: .utility) {
+                    await telemetryQueue.handleScreenDismissed()
                 }
             }
         case .ready(let entry):
@@ -675,9 +724,9 @@ public actor PresentationCoordinator {
                 await freqStore.release(reservationId: reservation.reservationId)
             }
         case .committing:
-            // Allow the atomic commit to complete cleanly; only dismiss() releases the lock afterwards.
-            if allowAfterCommit {
-                active?.dismissAfterCommit = true
+            // A concurrent dismiss must follow the initial view, and only if the commit succeeds.
+            if current.dismissAfterCommit == nil {
+                active?.dismissAfterCommit = dismissal
             }
         }
     }

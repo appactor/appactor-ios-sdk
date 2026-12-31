@@ -16,6 +16,7 @@ public struct AppActorScreenContext: Codable, Sendable, Equatable {
     public let buildId: String?
     public let environment: String?
     public let packageKey: String?
+    public let stepId: String?
 
     public init(
         placementId: String? = nil,
@@ -27,7 +28,8 @@ public struct AppActorScreenContext: Codable, Sendable, Equatable {
         revisionId: String? = nil,
         buildId: String? = nil,
         environment: String? = nil,
-        packageKey: String? = nil
+        packageKey: String? = nil,
+        stepId: String? = nil
     ) {
         self.placementId = placementId
         self.campaignId = campaignId
@@ -39,6 +41,7 @@ public struct AppActorScreenContext: Codable, Sendable, Equatable {
         self.buildId = buildId
         self.environment = environment
         self.packageKey = packageKey
+        self.stepId = stepId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -52,6 +55,7 @@ public struct AppActorScreenContext: Codable, Sendable, Equatable {
         case buildId
         case environment
         case packageKey
+        case stepId
     }
 
     public init(from decoder: Decoder) throws {
@@ -66,6 +70,7 @@ public struct AppActorScreenContext: Codable, Sendable, Equatable {
         self.buildId = try container.decodeIfPresent(String.self, forKey: .buildId)
         self.environment = try container.decodeIfPresent(String.self, forKey: .environment)
         self.packageKey = try container.decodeIfPresent(String.self, forKey: .packageKey)
+        self.stepId = try container.decodeIfPresent(String.self, forKey: .stepId)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -80,5 +85,6 @@ public struct AppActorScreenContext: Codable, Sendable, Equatable {
         try container.encodeIfPresent(buildId, forKey: .buildId)
         try container.encodeIfPresent(environment, forKey: .environment)
         try container.encodeIfPresent(packageKey, forKey: .packageKey)
+        try container.encodeIfPresent(stepId, forKey: .stepId)
     }
 }
