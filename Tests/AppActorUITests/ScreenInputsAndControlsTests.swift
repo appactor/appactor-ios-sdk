@@ -433,6 +433,28 @@ final class ScreenInputsAndControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testNavigateWithWaitsFalseSkipsRequiredField() async throws {
+        let flow = ResolvedFlow(
+            schemaVersion: "1.0", compilerDigest: "test", minSdkVersion: "0.0.1", capabilities: [],
+            id: "skip", language: "en", direction: .ltr, entry: "form",
+            screens: [
+                ResolvedScreen(id: "form", gates: [
+                    .object(["kind": .string("field"), "name": .string("email"), "required": .bool(true)])
+                ]),
+                ResolvedScreen(id: "next")
+            ]
+        )
+        let session = try ScreenPresentationSession(flow: flow)
+        let navigate: JSONValue = .object(["type": .string("navigate"), "screen": .string("next")])
+        await session.dispatchAction(navigate)
+        XCTAssertEqual(session.activeScreen?.id, "form")
+        XCTAssertNotNil(session.validationErrors["email"])
+        await session.dispatchAction(navigate, waits: false)
+        XCTAssertEqual(session.activeScreen?.id, "next")
+        XCTAssertTrue(session.validationErrors.isEmpty)
+    }
+
+    @MainActor
     func testOpenSheetUnrestrictedAndOverrideRouterCannotBypassForwardGate() async throws {
         let flow = ResolvedFlow(
             schemaVersion: "1.0",

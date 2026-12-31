@@ -91,10 +91,10 @@ struct ScreenButtonView: View {
         )
         let onTapDict = resolvedAction?.objectValue
         let actionType = onTapDict?["type"]?.stringValue
-        let requiresGates = ScreenActionEvent.requiresGateValidation(onTapDict)
+        let waits = node.bool("waits") ?? true
         let isClose = actionType == "close"
         let isStoreAction = actionType == "purchase" || actionType == "restore"
-        let checksGates = enabled && (actionType == "navigate" ? (node.bool("waits") ?? true) : requiresGates)
+        let checksGates = enabled && ScreenActionEvent.requiresGateValidation(onTapDict, waits: waits)
         let gateResult = checksGates
             ? session.validateCurrentScreenGates(publishErrors: false, announceFailure: false)
             : .valid
@@ -155,7 +155,8 @@ struct ScreenButtonView: View {
                 await session.dispatchAction(
                     resolvedAction,
                     sourceNodeId: stableId,
-                    expectedGeneration: capturedGeneration
+                    expectedGeneration: capturedGeneration,
+                    waits: waits
                 )
             }
         } label: {
@@ -207,7 +208,7 @@ struct ScreenButtonView: View {
         .accessibilityRemoveTraits(isSelected ? [] : .isSelected)
         .modifier(OptionalButtonA11yLabelModifier(label: effectiveNode.string("accessibilityLabel")))
         .modifier(OptionalButtonA11yHintModifier(hint: gateResult.hintSummary))
-        .modifier(OptionalButtonBusyValueModifier(isBusy: busy))
+        .modifier(OptionalButtonBusyValueModifier(isBusy: busy, language: session.flow.language))
         .allowsHitTesting(isVisuallyOpaque)
         .accessibilityHidden(!isVisuallyOpaque)
 
@@ -437,10 +438,11 @@ private struct OptionalButtonA11yHintModifier: ViewModifier {
 
 private struct OptionalButtonBusyValueModifier: ViewModifier {
     let isBusy: Bool
+    let language: String
 
     func body(content: Content) -> some View {
         if isBusy {
-            content.accessibilityValue("Loading")
+            content.accessibilityValue(ScreenLocalizedStrings.voiceOver(language: language).loading)
         } else {
             content
         }

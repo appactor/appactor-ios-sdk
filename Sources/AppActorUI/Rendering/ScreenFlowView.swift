@@ -72,6 +72,7 @@ struct ScreenFlowView: View {
             if let sheetScreen = nestedSheetScreen {
                 ScreenSectionScaffoldView(screen: sheetScreen, session: session)
                     .id(sheetScreen.id)
+                    .interactiveDismissDisabled(session.isStoreActionInFlight)
                     .environment(\.layoutDirection, session.layoutDirection)
                     .environment(\.screenReduceMotionOverride, reduceMotionOverride)
                     .modifier(ScreenPriceChangeAlertModifier(session: session, isActive: true))

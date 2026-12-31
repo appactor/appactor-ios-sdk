@@ -2,11 +2,12 @@ import Foundation
 @_spi(AppActorScreens) import AppActor
 
 extension ScreenRepository {
+    @discardableResult
     func triggerBackgroundRefresh(
         environment: ScreenEnvironment,
         capturedConfig: AppActorScreensConfigurationSnapshot,
         preferredLocales: [String]
-    ) {
+    ) -> Task<Void, Never> {
         let key = namespaceKey(apiKey: capturedConfig.apiKey, environment: environment)
         let deadlineInstant = ContinuousClock.now + .seconds(30)
         let task = getOrCreateManifestTask(
@@ -17,7 +18,7 @@ extension ScreenRepository {
             timeoutInterval: 30,
             verifyEntryPacks: true
         )
-        Task { [weak self] in
+        return Task { [weak self] in
             guard let self else { return }
             guard let outcome = try? await task.value else { return }
             _ = try? await self.ensureManifestEntryPacksVerified(
@@ -27,7 +28,8 @@ extension ScreenRepository {
                 environment: environment,
                 preferredLocales: preferredLocales,
                 capturedConfig: capturedConfig,
-                deadlineInstant: deadlineInstant
+                deadlineInstant: deadlineInstant,
+                skipIncompatible: true
             )
         }
     }
@@ -82,7 +84,7 @@ extension ScreenRepository {
         let now = nowProvider()
         let store = manifestStore(for: apiKey, environment: environment)
         let cache = packCache(for: apiKey, environment: environment)
-        let existingValid = await validPreviousRecord(key: key, store: store, now: now)
+        let previous = await recordForRevalidation(key: key, store: store, now: now)
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -90,8 +92,8 @@ extension ScreenRepository {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = timeoutInterval
         request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
-        if let existingValid {
-            request.setValue(existingValid.record.etag, forHTTPHeaderField: "If-None-Match")
+        if let previous {
+            request.setValue(previous.record.etag, forHTTPHeaderField: "If-None-Match")
         }
 
         let (body, http) = try await BoundedHTTPDownloader.fetch(
@@ -111,8 +113,8 @@ extension ScreenRepository {
             body: body,
             apiKey: apiKey,
             target: path,
-            sentETag: existingValid?.record.etag,
-            digest: existingValid?.record.bodySha256,
+            sentETag: previous?.record.etag,
+            digest: previous?.record.bodySha256,
             key: v1Key,
             keyring: keyring,
             now: verifyNow
@@ -134,7 +136,7 @@ extension ScreenRepository {
         await hydrateLatestAppliedSignedAtIfNeeded(key: key, store: store)
 
         if http.statusCode == 304 {
-            guard let existingValid else {
+            guard let previous else {
                 throw ScreenError.failed("Received 304 without valid cached manifest.")
             }
             guard isSequenceCurrent(key: key, fetchSeq: fetchSeq, signedAt: signedAt) else {
@@ -147,7 +149,7 @@ extension ScreenRepository {
                 key: key,
                 apiKey: apiKey,
                 environment: environment,
-                additional: Set(existingValid.manifest.blockedRevisionIds)
+                additional: Set(previous.manifest.blockedRevisionIds)
             )
             try verifySessionUnchanged(captured: capturedConfig)
             guard isSequenceCurrent(key: key, fetchSeq: fetchSeq, signedAt: signedAt) else {
@@ -161,18 +163,18 @@ extension ScreenRepository {
             }
 
             let refreshedRecord = PersistedManifestRecord(
-                apiKeySha256: existingValid.record.apiKeySha256,
+                apiKeySha256: previous.record.apiKeySha256,
                 environment: environment,
-                rawBody: existingValid.record.rawBody,
+                rawBody: previous.record.rawBody,
                 etag: responseETag,
-                bodySha256: existingValid.record.bodySha256,
+                bodySha256: previous.record.bodySha256,
                 signedAt: signedAt,
                 expiresAt: expiresAt,
                 keyId: keyId,
                 fetchedAt: verifyNow
             )
             let snapshot = ManifestSnapshot(
-                manifest: existingValid.manifest,
+                manifest: previous.manifest,
                 etag: refreshedRecord.etag,
                 bodySha256: refreshedRecord.bodySha256,
                 signedAt: refreshedRecord.signedAt,
@@ -230,7 +232,7 @@ extension ScreenRepository {
         }
 
         // Content change detection relies strictly on signed ETag / bodySha256 (never generation alone).
-        let previousRecord = existingValid?.record
+        let previousRecord = previous?.record
         let contentChanged: Bool
         if let previousRecord {
             contentChanged = previousRecord.bodySha256 != bodySha256
@@ -264,7 +266,7 @@ extension ScreenRepository {
             return ManifestFetchOutcome(snapshot: snapshot, record: newRecord, fetchSeq: fetchSeq)
         }
 
-        guard let existingValid else {
+        guard let previous, !previous.isExpired else {
             // Cold start or previous active manifest expired: promote immediately.
             _ = try await promoteManifest(
                 snapshot: snapshot,
@@ -289,7 +291,7 @@ extension ScreenRepository {
             shouldPromoteImmediately = true
         } else {
             let existingIsComplete = await areAllNonBlockedEntriesVerified(
-                existingValid.manifest,
+                previous.manifest,
                 cache: cache,
                 preferredLocales: preferredLocales,
                 blocked: latestBlocked
@@ -329,7 +331,8 @@ extension ScreenRepository {
         environment: ScreenEnvironment,
         preferredLocales: [String],
         capturedConfig: AppActorScreensConfigurationSnapshot,
-        deadlineInstant: ContinuousClock.Instant
+        deadlineInstant: ContinuousClock.Instant,
+        skipIncompatible: Bool = false
     ) async throws {
         try verifySessionUnchanged(captured: capturedConfig)
         guard isSequenceCurrent(key: key, fetchSeq: outcome.fetchSeq, signedAt: outcome.snapshot.signedAt) else {
@@ -345,7 +348,6 @@ extension ScreenRepository {
             additional: Set(outcome.snapshot.manifest.blockedRevisionIds)
         )
         let downloader = makeDownloader()
-
         for entry in outcome.snapshot.manifest.entries.values {
             try verifySessionUnchanged(captured: capturedConfig)
             guard isSequenceCurrent(key: key, fetchSeq: outcome.fetchSeq, signedAt: outcome.snapshot.signedAt) else {
@@ -354,46 +356,41 @@ extension ScreenRepository {
             if isBlocked(entry.revisionId, in: blocked) {
                 continue
             }
-            try downloader.validateEntryCompatibility(entry)
-            let resolved = ScreenLocaleResolver.resolve(
-                preferredLocales: preferredLocales,
-                availableLanguages: Set(entry.artifacts.keys)
-            )
-            guard let artifact = entry.artifacts[resolved.language] else {
-                throw ScreenError.failed("Pack artifact missing for resolved language \"\(resolved.language)\".")
+            try Task.checkCancellation()
+            if skipIncompatible {
+                do {
+                    try downloader.validateEntryCompatibility(entry)
+                } catch {
+                    continue
+                }
             }
-            if await cache.load(jsonSha256: artifact.jsonSha256) != nil {
-                continue
-            }
-            guard let packBaseUrl = outcome.snapshot.manifest.packBaseUrl else {
-                throw ScreenError.failed("Manifest missing packBaseUrl for pack download.")
-            }
-            _ = try await fetchAndCachePack(
-                artifact: artifact,
-                packBaseUrl: packBaseUrl,
-                key: key,
+            let remaining = Self.remainingSeconds(until: deadlineInstant)
+            _ = try await loadExactPack(
+                for: entry,
+                packBaseUrl: outcome.snapshot.manifest.packBaseUrl,
                 environment: environment,
                 preferredLocales: preferredLocales,
-                cache: cache,
-                capturedConfig: capturedConfig,
-                downloader: downloader,
-                deadlineInstant: deadlineInstant
-            )
+                blockedRevisionIds: blocked,
+                deadline: remaining
+            ).get()
         }
 
-        let postBlocked = await effectiveBlockedRevisions(
-            key: key,
-            apiKey: apiKey,
-            environment: environment,
-            additional: Set(outcome.snapshot.manifest.blockedRevisionIds)
-        )
-        guard await areAllNonBlockedEntriesVerified(
-            outcome.snapshot.manifest,
-            cache: cache,
-            preferredLocales: preferredLocales,
-            blocked: postBlocked
-        ) else {
-            throw ScreenError.failed("Manifest entry pack verification incomplete before promotion.")
+        try Task.checkCancellation()
+        if !skipIncompatible {
+            let postBlocked = await effectiveBlockedRevisions(
+                key: key,
+                apiKey: apiKey,
+                environment: environment,
+                additional: Set(outcome.snapshot.manifest.blockedRevisionIds)
+            )
+            guard await areAllNonBlockedEntriesVerified(
+                outcome.snapshot.manifest,
+                cache: cache,
+                preferredLocales: preferredLocales,
+                blocked: postBlocked
+            ) else {
+                throw ScreenError.failed("Manifest entry pack verification incomplete before promotion.")
+            }
         }
 
         let promoted = try await promoteManifest(

@@ -180,7 +180,8 @@ struct ScreenTextFieldView: View {
                 currentValue: currentValue,
                 errorMessage: inlineError,
                 isInvalid: showInvalidVisual || inlineError != nil,
-                isRequired: checks.required
+                isRequired: checks.required,
+                language: session.flow.language
             ))
             .disabled(!isInteractive)
             .allowsHitTesting(isVisuallyOpaque)
@@ -255,8 +256,10 @@ private struct OptionalTextFieldA11yModifier: ViewModifier {
     let errorMessage: String?
     let isInvalid: Bool
     let isRequired: Bool
+    let language: String
 
     func body(content: Content) -> some View {
+        let labels = ScreenLocalizedStrings.voiceOver(language: language)
         let labeled: AnyView = {
             if let label, !label.isEmpty {
                 return AnyView(content.accessibilityLabel(label))
@@ -266,7 +269,8 @@ private struct OptionalTextFieldA11yModifier: ViewModifier {
 
         let valued: AnyView = {
             if isInvalid, let errorMessage, !errorMessage.isEmpty {
-                let text = currentValue.isEmpty ? "Invalid: \(errorMessage)" : "\(currentValue), Invalid: \(errorMessage)"
+                let invalid = labels.invalid(errorMessage)
+                let text = currentValue.isEmpty ? invalid : "\(currentValue), \(invalid)"
                 return AnyView(labeled.accessibilityValue(text))
             }
             return labeled
@@ -275,7 +279,7 @@ private struct OptionalTextFieldA11yModifier: ViewModifier {
         if let errorMessage, !errorMessage.isEmpty {
             valued.accessibilityHint(errorMessage)
         } else if isRequired {
-            valued.accessibilityHint("Required")
+            valued.accessibilityHint(labels.required)
         } else {
             valued
         }
@@ -423,7 +427,7 @@ struct ScreenSliderView: View {
         let stateVar = node.string("stateVar")
         let enabled = node.bool("enabled") ?? true
         let label = node.string("label")
-        let a11yLabel = node.string("accessibilityLabel") ?? label ?? "Slider"
+        let a11yLabel = node.string("accessibilityLabel") ?? label ?? ScreenLocalizedStrings.voiceOver(language: session.flow.language).slider
         let localKey = node.stableIdentity(screenId: screenId, path: path)
         let trackColor = ScreenStyleParser.resolveColor(node.properties["trackColor"], colorScheme: colorScheme) ?? Color.secondary.opacity(0.3)
         let fillColor = ScreenStyleParser.resolveColor(node.properties["fillColor"], colorScheme: colorScheme) ?? .accentColor
@@ -583,7 +587,7 @@ struct ScreenPickerView: View {
         let defaultValue = node.string("defaultValue")
         let enabled = node.bool("enabled") ?? true
         let label = node.string("label")
-        let a11yLabel = node.string("accessibilityLabel") ?? label ?? "Picker"
+        let a11yLabel = node.string("accessibilityLabel") ?? label ?? ScreenLocalizedStrings.voiceOver(language: session.flow.language).picker
         let options = ScreenPickerOption.parse(from: node)
         let optionIds = options.map(\.value)
         let localKey = node.stableIdentity(screenId: screenId, path: path)

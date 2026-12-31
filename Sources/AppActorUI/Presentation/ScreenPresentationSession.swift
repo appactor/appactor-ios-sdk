@@ -106,6 +106,7 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     // Store success survives later attempts and wrapper-driven dismissal.
     var storeDismissReason: ScreenDismissReason?
     private var didEmitPresented: Bool = false
+    private var didEmitAnswers = false
     private var didInvokeOnDismissed: Bool = false
     private var activeDismissTask: Task<Void, Never>?
     private let didInitiateTerminalCleanup = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -525,17 +526,32 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
         }
     }
 
+    func emitAnswersIfNeeded() {
+        guard !didEmitAnswers else { return }
+        let answers = collectedAnswers
+        guard !answers.isEmpty else { return }
+        didEmitAnswers = true
+        emitEvent(.answersCollected(answers))
+    }
+
     private func notifyDismissedOnce() {
         guard !didInvokeOnDismissed else { return }
         didInvokeOnDismissed = true
         let dismissedCallback = onDismissed
         onDismissed = nil
         dismissedCallback?()
+        emitAnswersIfNeeded()
         emitEvent(.dismissed)
+        onCustomActionResult = nil
+        releaseCallbacksIfFinished()
+    }
+
+    // Dismissal and StoreKit completion can finish in either order.
+    func releaseCallbacksIfFinished() {
+        guard didInvokeOnDismissed, !isStoreActionInFlight else { return }
         onEvent = nil
         globalEventHandler = nil
         onPurchaseOutcome = nil
         onRestoreOutcome = nil
-        onCustomActionResult = nil
     }
 }

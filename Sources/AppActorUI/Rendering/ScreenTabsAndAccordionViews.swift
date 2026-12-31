@@ -123,6 +123,7 @@ struct ScreenTabsView: View {
         let _ = session.selectedPackageKey
         let style = ScreenSurfaceStyle.parse(from: node)
         let look = node.string("look") ?? "segment"
+        let labels = ScreenLocalizedStrings.voiceOver(language: session.flow.language)
         let tabs = node.children ?? []
         let bar = node.object("bar")
         let minHeight = CGFloat(bar?["minHeight"]?.doubleValue ?? 44)
@@ -241,7 +242,7 @@ struct ScreenTabsView: View {
                     .accessibilityLabel(title)
                     .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
                     .accessibilityRemoveTraits(isSelected ? [] : .isSelected)
-                    .accessibilityHint("Tab \(index + 1) of \(tabs.count)")
+                    .accessibilityHint(labels.tab(index: index + 1, count: tabs.count))
                     .modifier(OptionalTestTagModifier(tag: tab.string("testTag")))
                 }
             }
@@ -296,6 +297,9 @@ struct ScreenTabsView: View {
                     .disabled(!isSelected || !parentIsContentActive)
                     .accessibilityHidden(!isSelected || !parentIsContentActive)
                     .environment(\.isContentActive, isSelected && parentIsContentActive)
+                    .transformEnvironment(\.isAdjacentCarouselPage) { adjacent in
+                        adjacent = adjacent && isSelected
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -430,6 +434,7 @@ struct ScreenAccordionView: View {
     var body: some View {
         let _ = session.stateRevision
         let title = node.string("title") ?? ""
+        let labels = ScreenLocalizedStrings.voiceOver(language: session.flow.language)
         let defaultExpanded = node.bool("defaultExpanded") ?? false
         let enabled = node.bool("enabled") ?? true
         let spacing = CGFloat(max(0, node.double("spacing") ?? 8))
@@ -483,8 +488,8 @@ struct ScreenAccordionView: View {
             .disabled(!enabled)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityLabel)
-            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
-            .accessibilityHint(isExpanded ? "Double tap to collapse" : "Double tap to expand")
+            .accessibilityValue(isExpanded ? labels.expanded : labels.collapsed)
+            .accessibilityHint(isExpanded ? labels.collapseHint : labels.expandHint)
             .accessibilityAddTraits(.isButton)
 
             if isExpanded, let child = node.childNode {

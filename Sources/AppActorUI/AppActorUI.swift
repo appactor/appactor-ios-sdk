@@ -85,6 +85,10 @@ public final class AppActorUI {
     /// Shared singleton instance.
     public static let shared = AppActorUI()
 
+    nonisolated static func decodeFlow(_ data: Data) async throws -> ResolvedFlow {
+        try JSONDecoder().decode(ResolvedFlow.self, from: data)
+    }
+
     private struct ActiveRuntimeKey: Equatable {
         let baseURL: URL
         let apiKey: String
@@ -130,6 +134,7 @@ public final class AppActorUI {
     private var activeRuntimeKey: ActiveRuntimeKey?
     private var activeSessions: [WeakPresentationSession] = []
     private var runtimeGeneration: UInt64 = 0
+    private(set) var startupWarmupTask: Task<Void, Never>?
     private var fallbackSyncTask: (generation: UInt64, task: Task<Void, Never>)?
     private let resetRegistration = UIResetRegistration()
     private let configurationProvider: @Sendable () -> AppActorScreensConfigurationSnapshot?
@@ -154,6 +159,7 @@ public final class AppActorUI {
     }
 
     deinit {
+        startupWarmupTask?.cancel()
         telemetryFlushController?.stop()
     }
 
@@ -184,6 +190,8 @@ public final class AppActorUI {
 
     /// Clears cached runtime instances (e.g., on explicit teardown or tests).
     internal func reset() {
+        startupWarmupTask?.cancel()
+        startupWarmupTask = nil
         preloadScheduler.cancelAll()
         telemetryFlushController?.stop()
         telemetryFlushController = nil
@@ -503,7 +511,7 @@ public final class AppActorUI {
             return .failure(error)
         case .success(let prepared):
             do {
-                let flow = try JSONDecoder().decode(ResolvedFlow.self, from: prepared.pack.jsonData)
+                let flow = try await Self.decodeFlow(prepared.pack.jsonData)
                 let fallback = actionHandler
                 let configProvider = self.configurationProvider
                 let countryProvider = self.configuration.countryProvider
@@ -630,7 +638,7 @@ public final class AppActorUI {
             return .failure(error)
         case .success(let packResult):
             do {
-                let flow = try JSONDecoder().decode(ResolvedFlow.self, from: packResult.jsonData)
+                let flow = try await Self.decodeFlow(packResult.jsonData)
                 let fallback = actionHandler
                 let configProvider = self.configurationProvider
                 let countryProvider = self.configuration.countryProvider
@@ -760,6 +768,8 @@ public final class AppActorUI {
     }
 
     private func rebuildRuntime(using preloadedSnapshot: AppActorScreensConfigurationSnapshot? = nil) {
+        startupWarmupTask?.cancel()
+        startupWarmupTask = nil
         preloadScheduler.cancelAll()
         telemetryFlushController?.stop()
         telemetryFlushController = nil
@@ -825,6 +835,13 @@ public final class AppActorUI {
             fallbackSyncTask = (generation, task)
         } else {
             fallbackSyncTask = nil
+        }
+
+        if snapshot != nil, configuration.autoWarmIdlePlacements, configuration.environment.supportsCatalogManifest {
+            startupWarmupTask = Task(priority: .utility) { [configuration] in
+                guard !Task.isCancelled else { return }
+                await coord.preloadFirstPlacement(preferredLocales: configuration.preferredLocalesProvider())
+            }
         }
     }
 

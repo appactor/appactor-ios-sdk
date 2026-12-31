@@ -6,7 +6,7 @@ extension ScreenPresentationSession {
 
     /// Routes interactive `bottomSheet` pull-down / backdrop dismissal through `NavigationStateMachine`.
     func handleInteractiveSheetDismiss() async {
-        guard !isDismissed, navigationState.sheet != nil else { return }
+        guard !isDismissed, !isStoreActionInFlight, navigationState.sheet != nil else { return }
         _ = await handleNavigationAction(["type": .string("dismissSheet")])
     }
 
@@ -14,13 +14,14 @@ extension ScreenPresentationSession {
     func dispatchAction(
         _ action: JSONValue,
         sourceNodeId: String? = nil,
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        waits: Bool = true
     ) async {
         if let expectedGeneration, expectedGeneration != screenGeneration {
             suppressedStaleActionCount += 1
             return
         }
-        let requiresGates = ScreenActionEvent.requiresGateValidation(action.objectValue)
+        let requiresGates = ScreenActionEvent.requiresGateValidation(action.objectValue, waits: waits)
         if requiresGates {
             guard !isDismissed else { return }
             let validation = validateCurrentScreenGates(publishErrors: true, announceFailure: true)
@@ -34,7 +35,7 @@ extension ScreenPresentationSession {
             await defaultRouter?.dispatch(
                 action,
                 sourceNodeId: sourceNodeId,
-                gatesAlreadyValidated: requiresGates
+                gatesAlreadyValidated: requiresGates || !waits
             )
         }
     }
@@ -112,9 +113,7 @@ extension ScreenPresentationSession {
         }
 
         let nextScreenId = NavigationStateMachine.activeScreenOf(result.state)
-        if (actionType == "navigate" || actionType == "openSheet"),
-           let previousScreen,
-           previousScreenId != nextScreenId || result.dismissedFlow {
+        if let previousScreen, previousScreenId != nextScreenId {
             persistActiveScreenDefaults(for: previousScreen)
         }
 

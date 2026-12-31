@@ -28,6 +28,22 @@ actor ScreenManifestStore {
         let record: PersistedManifestRecord
         let manifest: PublicScreenManifest
         let isExpired: Bool
+
+        var snapshot: ManifestSnapshot {
+            var snapshot = ManifestSnapshot(
+                manifest: manifest, etag: record.etag, bodySha256: record.bodySha256,
+                signedAt: record.signedAt, expiresAt: record.expiresAt,
+                keyId: record.keyId, contentChanged: false
+            )
+            snapshot.isStaleIfError = isExpired
+            return snapshot
+        }
+
+        /// Expiry permits revalidation, but a clock rollback or a retired key does not.
+        func canRevalidate(now: TimeInterval, allowedKeyIds: Set<String>) -> Bool {
+            record.signedAt <= now + ScreenManifestStore.maxClockBackwardDrift
+                && ScreenManifestStore.isKeyAllowed(record.keyId, allowedKeyIds: allowedKeyIds)
+        }
     }
 
     /// Loads a manifest record from disk, validating namespace binding, body SHA-256, ETag, and JSON decoding.

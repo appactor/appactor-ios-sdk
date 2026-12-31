@@ -90,7 +90,7 @@ let terms: AppActorScreenPackageTerms?
         self.name = name
         self.priceString = priceString
         self.priceAmount = priceAmount
-        self.currencyCode = currencyCode
+        self.currencyCode = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.currencySymbol = currencySymbol
         self.periodUnit = periodUnit
         self.periodCount = periodCount
@@ -148,7 +148,7 @@ let terms: AppActorScreenPackageTerms?
         self.name = name
         self.priceString = priceString
         self.priceAmount = priceAmount
-        self.currencyCode = currencyCode
+        self.currencyCode = currencyCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.currencySymbol = currencySymbol
         self.periodUnit = periodUnit
         self.periodCount = periodCount
@@ -185,7 +185,6 @@ let terms: AppActorScreenPackageTerms?
         let introUnit = eligibleIntro.flatMap { ScreenPeriodUnit(rawValue: $0.period.unit.rawValue) }
         let introCount = eligibleIntro.map { max(1, $0.period.value * max(1, $0.periodCount)) }
         let isTrial = eligibleIntro?.paymentMode == .freeTrial
-        let symbol = currencyCode.isEmpty ? "" : ScreenMoneyFormatterCache.currencySymbol(for: currencyCode)
 
         return ScreenPackageSummary(
             id: lookupKey,
@@ -194,7 +193,6 @@ let terms: AppActorScreenPackageTerms?
             priceString: package.localizedPriceString,
             priceAmount: package.price.map { NSDecimalNumber(decimal: $0).doubleValue },
             currencyCode: currencyCode,
-            currencySymbol: symbol,
             periodUnit: periodUnit,
             periodCount: package.subscriptionPeriod?.value,
             introOfferUnit: introUnit,
@@ -241,15 +239,19 @@ let terms: AppActorScreenPackageTerms?
         return Double(periodCount) * periodUnit.monthsInUnit
     }
 
-    /// Highest renewing price per month across a set of sibling packages.
-    static func dearestPerMonth(in packages: [ScreenPackageSummary]) -> Double? {
-        let monthlyRates = packages.compactMap { summary -> Double? in
-            guard let price = summary.priceAmount, let months = summary.periodMonths, months > 0 else {
-                return nil
+    /// Only compare recurring prices within the same currency.
+    static func dearestPerMonth(in packages: [ScreenPackageSummary]) -> [String: Double] {
+        var rates: [String: Double] = [:]
+        for package in packages {
+            let code = package.currencyCode
+            guard !code.isEmpty, let price = package.priceAmount, price.isFinite, price > 0,
+                  let months = package.periodMonths else { continue }
+            let rate = price / months
+            if rate.isFinite, rate > rates[code, default: 0] {
+                rates[code] = rate
             }
-            return price / months
         }
-        return monthlyRates.max()
+        return rates
     }
 
     /// Builds the localized template variable dictionary for this package.
@@ -264,8 +266,19 @@ let terms: AppActorScreenPackageTerms?
             "name": name,
             "price": priceString
         ]
-        if !currencyCode.isEmpty { vars["currencyCode"] = currencyCode }
-        if !currencySymbol.isEmpty { vars["currencySymbol"] = currencySymbol }
+        let symbol = currencySymbol.isEmpty
+            ? ScreenMoneyFormatterCache.currencySymbol(for: currencyCode, displayPrice: priceString, language: language)
+            : currencySymbol
+        if !currencyCode.isEmpty {
+            vars["currencyCode"] = currencyCode
+            vars["currencySymbol"] = symbol
+        }
+
+        func formatMoney(_ amount: Double) -> String? {
+            ScreenMoneyFormatterCache.string(
+                for: amount, language: language, currencyCode: currencyCode, currencySymbol: symbol
+            )
+        }
 
         guard let periodUnit, let periodCount, periodCount > 0 else {
             return vars
@@ -281,16 +294,16 @@ let terms: AppActorScreenPackageTerms?
         )
 
         let perMonth = priceAmount.map { $0 / months }
-        if let perDay = pricePerDayString ?? perMonth.flatMap({ formatMoney($0 * ScreenPeriodUnit.day.monthsInUnit, language: language) }) {
+        if let perDay = pricePerDayString ?? perMonth.flatMap({ formatMoney($0 * ScreenPeriodUnit.day.monthsInUnit) }) {
             vars["pricePerDay"] = perDay
         }
-        if let perWeek = pricePerWeekString ?? perMonth.flatMap({ formatMoney($0 * ScreenPeriodUnit.week.monthsInUnit, language: language) }) {
+        if let perWeek = pricePerWeekString ?? perMonth.flatMap({ formatMoney($0 * ScreenPeriodUnit.week.monthsInUnit) }) {
             vars["pricePerWeek"] = perWeek
         }
-        if let perMonthStr = pricePerMonthString ?? perMonth.flatMap({ formatMoney($0, language: language) }) {
+        if let perMonthStr = pricePerMonthString ?? perMonth.flatMap({ formatMoney($0) }) {
             vars["pricePerMonth"] = perMonthStr
         }
-        if let perYear = pricePerYearString ?? perMonth.flatMap({ formatMoney($0 * ScreenPeriodUnit.year.monthsInUnit, language: language) }) {
+        if let perYear = pricePerYearString ?? perMonth.flatMap({ formatMoney($0 * ScreenPeriodUnit.year.monthsInUnit) }) {
             vars["pricePerYear"] = perYear
         }
 
@@ -341,12 +354,13 @@ let terms: AppActorScreenPackageTerms?
             if let comparePriceString, !comparePriceString.isEmpty {
                 vars["comparePrice"] = comparePriceString
             }
-        } else if let dearestPerMonth, dearestPerMonth > 0, let perMonth {
+        } else if !currencyCode.isEmpty, let dearestPerMonth, dearestPerMonth > 0,
+                  let perMonth, perMonth.isFinite, perMonth > 0, perMonth < dearestPerMonth {
             // Round down to avoid overstating savings.
             let computedDiscount = Int(floor(100.0 * (1.0 - perMonth / dearestPerMonth) + 1e-9))
             if computedDiscount >= 1 {
                 vars["discount"] = TemplateResolver.formatPercent(String(computedDiscount), storeWords: storeWords)
-                if let compare = comparePriceString ?? formatMoney(dearestPerMonth * months, language: language) {
+                if let compare = comparePriceString ?? formatMoney(dearestPerMonth * months) {
                     vars["comparePrice"] = compare
                 }
             }
@@ -444,15 +458,6 @@ let terms: AppActorScreenPackageTerms?
         calendar.timeZone = TimeZone.current
         return calendar.dateComponents([.year, .month, .day], from: Date())
     }
-
-    private func formatMoney(_ amount: Double, language: String) -> String? {
-        ScreenMoneyFormatterCache.string(
-            for: amount,
-            language: language,
-            currencyCode: currencyCode,
-            currencySymbol: currencySymbol
-        )
-    }
 }
 
 private final class ScreenMoneyFormatterCache: @unchecked Sendable {
@@ -463,41 +468,38 @@ private final class ScreenMoneyFormatterCache: @unchecked Sendable {
 
     private init() {}
 
-    static func currencySymbol(for currencyCode: String) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .currency
-        formatter.currencyCode = currencyCode
-        return formatter.currencySymbol ?? ""
+    static func currencySymbol(for currencyCode: String, displayPrice: String, language: String) -> String? {
+        guard !currencyCode.isEmpty else { return nil }
+        // StoreKit can disambiguate symbols (e.g. CA$) differently from the screen locale.
+        if let first = displayPrice.firstIndex(where: \.isNumber),
+           let last = displayPrice.lastIndex(where: \.isNumber) {
+            let affix = displayPrice[..<first] + displayPrice[displayPrice.index(after: last)...]
+            let symbol = affix.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+            if !symbol.isEmpty { return symbol }
+        }
+        return shared.formatter(language: language, currencyCode: currencyCode, currencySymbol: nil).currencySymbol
     }
 
-    static func string(for amount: Double, language: String, currencyCode: String, currencySymbol: String) -> String? {
-        shared.format(amount: amount, language: language, currencyCode: currencyCode, currencySymbol: currencySymbol)
+    static func string(for amount: Double, language: String, currencyCode: String, currencySymbol: String?) -> String? {
+        guard !currencyCode.isEmpty, amount.isFinite else { return nil }
+        return shared.formatter(language: language, currencyCode: currencyCode, currencySymbol: currencySymbol)
+            .string(from: NSNumber(value: amount))
     }
 
-    private func format(amount: Double, language: String, currencyCode: String, currencySymbol: String) -> String? {
-        guard amount.isFinite else { return nil }
-        let key = "\(language)|\(currencyCode)|\(currencySymbol)"
+    private func formatter(language: String, currencyCode: String, currencySymbol: String?) -> NumberFormatter {
+        let key = "\(language)|\(currencyCode)|\(currencySymbol ?? "")"
         lock.lock()
         defer { lock.unlock() }
-        let formatter: NumberFormatter
-        if let existing = formatters[key] {
-            formatter = existing
-        } else {
-            let created = NumberFormatter()
-            created.numberStyle = .currency
-            created.locale = Locale(identifier: language)
-            if !currencyCode.isEmpty {
-                created.currencyCode = currencyCode
-            }
-            if !currencySymbol.isEmpty {
-                created.currencySymbol = currencySymbol
-            }
-            if formatters.count >= 32 {
-                formatters.removeAll(keepingCapacity: true)
-            }
-            formatters[key] = created
-            formatter = created
+        if let existing = formatters[key] { return existing }
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: language)
+        formatter.numberStyle = .currency
+        formatter.currencyCode = currencyCode
+        if let currencySymbol { formatter.currencySymbol = currencySymbol }
+        if formatters.count >= 32 {
+            formatters.removeAll(keepingCapacity: true)
         }
-        return formatter.string(from: NSNumber(value: amount))
+        formatters[key] = formatter
+        return formatter
     }
 }

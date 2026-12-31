@@ -21,10 +21,10 @@ struct ScreenActionEvent: Sendable, Equatable {
         action["type"]?.stringValue
     }
 
-    static func requiresGateValidation(_ action: [String: JSONValue]?) -> Bool {
+    static func requiresGateValidation(_ action: [String: JSONValue]?, waits: Bool = true) -> Bool {
         guard let action else { return false }
         switch action["type"]?.stringValue {
-        case "navigate": return true
+        case "navigate": return waits
         case "customAction": return action["screen"]?.stringValue != nil || action["flow"]?.stringValue != nil
         default: return false
         }

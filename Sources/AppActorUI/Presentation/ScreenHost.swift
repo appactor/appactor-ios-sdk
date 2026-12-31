@@ -87,8 +87,19 @@ private struct ScreenSessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.screenIsUIKitHosted) private var isUIKitHosted
 
+    @ViewBuilder
+    private var flow: some View {
+        let content = ScreenFlowView(session: session)
+        if isUIKitHosted {
+            // Even interactiveDismissDisabled(false) can override the controller's isModalInPresentation.
+            content
+        } else {
+            content.interactiveDismissDisabled(session.isStoreActionInFlight)
+        }
+    }
+
     var body: some View {
-        ScreenFlowView(session: session)
+        flow
             .environment(\.layoutDirection, session.layoutDirection)
             .modifier(ScreenPriceChangeAlertModifier(session: session, isActive: !session.hasNestedSheet))
             #if os(iOS) && canImport(UIKit)
@@ -586,6 +597,7 @@ final class ScreenHostingController: UIHostingController<AnyView>, UIAdaptivePre
     private var didFinish = false
     private var observedStatusBarStyle: String?
     private var statusBarCancellable: AnyCancellable?
+    private var storeActionCancellable: AnyCancellable?
 
     init(
         session: ScreenPresentationSession,
@@ -599,6 +611,8 @@ final class ScreenHostingController: UIHostingController<AnyView>, UIAdaptivePre
             AppActorScreenView(internalSession: session)
                 .environment(\.screenIsUIKitHosted, true)
         ))
+        storeActionCancellable = session.$isStoreActionInFlight
+            .sink { [weak self] in self?.isModalInPresentation = $0 }
         statusBarCancellable = session.$navigationState
             .map { [weak session] navState -> String? in
                 guard let session,

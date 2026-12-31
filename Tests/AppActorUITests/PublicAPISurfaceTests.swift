@@ -17,6 +17,7 @@ final class PublicAPISurfaceTests: XCTestCase {
             let _: String = context.name
             let _: String = context.screenId
             let _: [String: AppActorAttributeValue] = context.params
+            let _: [String: AppActorAttributeValue] = context.answers
             return .completed(value: "pong")
         }
         ui.unregisterScreenAction(name: "contract.ping")
@@ -35,6 +36,8 @@ final class PublicAPISurfaceTests: XCTestCase {
             switch event {
             case .presented, .dismissed, .offerCodeRedemptionRequested, .manageSubscriptionsRequested:
                 break
+            case .answersCollected(let answers):
+                let _: [String: AppActorAttributeValue] = answers
             case .purchase(let outcome):
                 let _: ScreenPurchaseOutcome.Status = outcome.status
                 let _: String? = outcome.packageKey

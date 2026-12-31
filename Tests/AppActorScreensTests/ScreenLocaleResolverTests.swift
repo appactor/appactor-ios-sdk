@@ -27,12 +27,31 @@ final class ScreenLocaleResolverTests: XCTestCase {
         XCTAssertEqual(ScreenLocaleResolver.resolve(preferredLocales: ["xx-YY"], availableLanguages: ["tr", "en-US"]), ResolvedLocale(language: "en-US", direction: .ltr))
     }
 
-    func testRespectsAvailableLanguagesWithoutCrossRegionSubstitution() {
-        // Distinct English store variant unavailable -> falls through to second preferred locale ("tr"), never "en-GB" -> "en-US" ahead of "tr".
-        XCTAssertEqual(
-            ScreenLocaleResolver.resolve(preferredLocales: ["en-GB", "tr-TR"], availableLanguages: ["en-US", "tr"]),
-            ResolvedLocale(language: "tr", direction: .ltr)
-        )
+    func testRegionalFallbackPrecedesNextPreferredLocale() {
+        let cases = [
+            "es_MX": ["es-MX", "es-ES"],
+            "es-419": ["es-419", "es-MX", "es-ES"],
+            "fr-CA": ["fr-CA", "fr-FR"],
+            "pt-PT": ["pt-PT", "pt-BR"],
+            "en-GB": ["en-GB", "en-US"],
+            "en-AU": ["en-AU", "en-US"],
+            "en-CA": ["en-CA", "en-US"]
+        ]
+        for (locale, expected) in cases {
+            XCTAssertEqual(ScreenLocaleResolver.canonicalCandidates(for: locale), expected)
+            let resolved = ScreenLocaleResolver.resolve(
+                preferredLocales: [locale, "tr-TR"], availableLanguages: [expected[1], "tr"]
+            )
+            XCTAssertEqual(resolved.language, expected[1])
+        }
+    }
+
+    func testChineseScriptTakesPrecedenceOverRegion() {
+        XCTAssertEqual(ScreenLocaleResolver.resolve("zh-Hans-TW").language, "zh-Hans")
+        XCTAssertEqual(ScreenLocaleResolver.resolve("zh-Hant-CN").language, "zh-Hant")
+    }
+
+    func testFallbackForUnknownLanguage() {
         // Unknown locale with non-en-US sourceLanguage still strictly falls back to "en-US".
         XCTAssertEqual(
             ScreenLocaleResolver.resolve(preferredLocales: ["zz-ZZ"], availableLanguages: ["tr"]),

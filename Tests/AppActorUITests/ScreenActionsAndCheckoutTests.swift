@@ -25,6 +25,69 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
     // MARK: - 1. Custom Actions, Post-Action Navigation & OAuth
 
     @MainActor
+    func testCollectedAnswersIncludeVisitedAndActiveDefaultsUntilOverridden() async throws {
+        let plan = ScreenNode(type: "ChoiceGroup", children: [
+            ScreenNode(type: "Choice", properties: ["value": .string("pro"), "selectedByDefault": .bool(true)])
+        ], properties: ["name": .string("plan"), "select": .string("one")])
+        let preferences = ScreenNode(type: "Column", children: [
+            ScreenNode(type: "Switch", properties: ["name": .string("alerts"), "defaultValue": .bool(true)]),
+            ScreenNode(type: "Slider", properties: ["name": .string("score"), "defaultValue": .int(7), "step": .int(5)]),
+            ScreenNode(type: "Picker", properties: [
+                "name": .string("language"), "defaultValue": .string("tr"),
+                "options": .array([.object(["value": .string("tr"), "label": .string("Türkçe")])])
+            ])
+        ])
+        let session = try ScreenPresentationSession(flow: Self.makeFlow(screens: [
+            ResolvedScreen(id: "home", body: ScreenBodySection(child: plan)),
+            ResolvedScreen(id: "settings", body: ScreenBodySection(child: preferences))
+        ]))
+        XCTAssertEqual(session.collectedAnswers, ["plan": "pro"])
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("settings")])
+        XCTAssertEqual(session.collectedAnswers, ["plan": "pro", "alerts": true, "score": 5, "language": "tr"])
+        session.setSwitchValue(name: "alerts", stateVar: nil, value: false)
+        XCTAssertEqual(session.collectedAnswers["alerts"], false)
+        await session.handleNavigationAction(["type": .string("back")])
+        XCTAssertEqual(session.collectedAnswers, ["plan": "pro", "alerts": false, "score": 5, "language": "tr"])
+    }
+
+    @MainActor
+    func testNamedAnswersReachCustomActionAndDismissalOnceWithoutTelemetry() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        session.setTextFieldValue("email", value: "private@example.com")
+        session.setChoiceSelection("topics", values: ["a", "b"])
+        await session.dispatchAction(.object(["type": .string("navigate"), "screen": .string("B")]))
+        session.stateStore.setSwitch("alerts", value: false)
+        session.stateStore.setSlider("score", value: 0)
+        session.stateStore.setPicker("language", value: "tr")
+        session.stateStore.setLocalSwitch("temporary", value: true)
+        session.stateStore.setAccordionExpanded("details", expanded: true)
+        session.setTextFieldValue("cleared", value: "")
+        let answers: [String: AppActorAttributeValue] = [
+            "email": "private@example.com", "topics": .array(["a", "b"]),
+            "alerts": false, "score": 0, "language": "tr"
+        ]
+        session.actionRegistry.registerScreenAction(name: "save") { context in
+            XCTAssertEqual(context.answers, answers)
+            XCTAssertTrue(context.params.isEmpty)
+            return .completed()
+        }
+        var events: [ScreenEvent] = []
+        session.onEvent = { events.append($0) }
+        await session.dispatchAction(.object(["type": .string("customAction"), "name": .string("save")]))
+        await session.dispatchAction(.object(["type": .string("close")]))
+        await session.dismiss()
+        XCTAssertEqual(events, [.customActionCompleted(name: "save", value: nil), .answersCollected(answers), .dismissed])
+        let telemetry = await queue.queuedEvents()
+        XCTAssertFalse(telemetry.isEmpty)
+        let json = String(decoding: try JSONEncoder().encode(telemetry), as: UTF8.self)
+        XCTAssertFalse(json.contains("private@example.com"))
+        XCTAssertFalse(json.contains("answers"))
+    }
+
+    @MainActor
     func testCustomActionTimeoutLateSuppressionAndCorrelation() async throws {
         XCTAssertEqual(ScreenActionRegistry.defaultActionTimeout, .seconds(15))
 

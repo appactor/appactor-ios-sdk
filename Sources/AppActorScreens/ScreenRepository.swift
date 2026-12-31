@@ -116,22 +116,8 @@ public actor ScreenRepository {
         }
 
         let store = manifestStore(for: config.apiKey, environment: environment)
-        if let loaded = await store.loadRecord(now: now) {
-            let persistedBlocked = await store.loadBlockedRevisions()
-            recordBlockedRevisions(Array(persistedBlocked) + loaded.manifest.blockedRevisionIds, key: key, replace: false)
-            guard !loaded.isExpired,
-                  ScreenManifestStore.isKeyAllowed(loaded.record.keyId, allowedKeyIds: allowedKeyIds) else {
-                return nil
-            }
-            let snapshot = ManifestSnapshot(
-                manifest: loaded.manifest,
-                etag: loaded.record.etag,
-                bodySha256: loaded.record.bodySha256,
-                signedAt: loaded.record.signedAt,
-                expiresAt: loaded.record.expiresAt,
-                keyId: loaded.record.keyId,
-                contentChanged: false
-            )
+        if let loaded = await diskRecordForRevalidation(key: key, store: store, now: now), !loaded.isExpired {
+            let snapshot = loaded.snapshot
             memoryManifests[key] = (snapshot, loaded.record)
             return snapshot
         }
@@ -141,6 +127,7 @@ public actor ScreenRepository {
     /// Loads a verified manifest within one single total cold-start deadline.
     /// - Valid unexpired cache returns immediately (`0 ms`), scheduling background refresh if stale.
     /// - Cold start awaits the coalesced in-flight request bounded by the remaining deadline.
+    /// - On transient fetch failure, normal placement loads may use expired disk state with CAS packs only.
     /// - When `verifyEntryPacks` is `true`, non-blocked entry packs are verified and cached before
     ///   promoting the new manifest over the previous complete active snapshot; any new
     ///   `blockedRevisionIds` are merged and persisted immediately even if pack verification fails.
@@ -212,7 +199,17 @@ public actor ScreenRepository {
             verifyEntryPacks: verifyEntryPacks
         )
         do {
-            let outcome = try await Self.awaitWithDeadline(task: task, deadline: deadlineInstant)
+            let outcome: ManifestFetchOutcome
+            do {
+                outcome = try await Self.awaitWithDeadline(task: task, deadline: deadlineInstant)
+            } catch where !forceRefresh && !verifyEntryPacks && Self.isTransientManifestError(error) {
+                let store = manifestStore(for: initialConfig.apiKey, environment: environment)
+                guard let loaded = await diskRecordForRevalidation(key: key, store: store, now: nowProvider()),
+                      loaded.isExpired else { throw error }
+                try Task.checkCancellation()
+                try verifySessionUnchanged(captured: initialConfig)
+                return .success(loaded.snapshot)
+            }
             if Task.isCancelled {
                 return .failure(.skipped(reason: "cancelled"))
             }
@@ -244,6 +241,23 @@ public actor ScreenRepository {
             }
             return .failure(.failed(error.localizedDescription))
         }
+    }
+
+    private static func isTransientManifestError(_ error: Error) -> Bool {
+        if let http = error as? BoundedHTTPDownloader.HTTPStatusError {
+            return (500...599).contains(http.statusCode)
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .notConnectedToInternet, .networkConnectionLost, .cannotFindHost,
+                 .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff,
+                 .callIsActive:
+                return true
+            default:
+                return false
+            }
+        }
+        return error as? ScreenError == .timeout
     }
 
     // MARK: - Blocklist (Tier 0 / 1 / 2)
@@ -492,26 +506,27 @@ public actor ScreenRepository {
         return entries.first(where: { $0.value.screenRowId == entry.screenRowId })?.key
     }
 
-    func validPreviousRecord(
+    func recordForRevalidation(
         key: String,
         store: ScreenManifestStore,
         now: TimeInterval
-    ) async -> (record: PersistedManifestRecord, manifest: PublicScreenManifest)? {
-        if let mem = memoryManifests[key] {
-            if isRecordValid(mem.record, now: now) {
-                return (mem.record, mem.snapshot.manifest)
-            }
-            memoryManifests.removeValue(forKey: key)
+    ) async -> ScreenManifestStore.LoadedManifest? {
+        if let mem = memoryManifests[key], isRecordValid(mem.record, now: now) {
+            return .init(record: mem.record, manifest: mem.snapshot.manifest, isExpired: false)
         }
-        if let loaded = await store.loadRecord(now: now) {
-            let persistedBlocked = await store.loadBlockedRevisions()
-            recordBlockedRevisions(Array(persistedBlocked) + loaded.manifest.blockedRevisionIds, key: key, replace: false)
-            if !loaded.isExpired,
-               ScreenManifestStore.isKeyAllowed(loaded.record.keyId, allowedKeyIds: allowedKeyIds) {
-                return (loaded.record, loaded.manifest)
-            }
-        }
-        return nil
+        return await diskRecordForRevalidation(key: key, store: store, now: now)
+    }
+
+    private func diskRecordForRevalidation(
+        key: String,
+        store: ScreenManifestStore,
+        now: TimeInterval
+    ) async -> ScreenManifestStore.LoadedManifest? {
+        guard let loaded = await store.loadRecord(now: now) else { return nil }
+        // Retain revocations even when the signing key has since been retired.
+        let persistedBlocked = await store.loadBlockedRevisions()
+        recordBlockedRevisions(Array(persistedBlocked) + loaded.manifest.blockedRevisionIds, key: key, replace: false)
+        return loaded.canRevalidate(now: now, allowedKeyIds: allowedKeyIds) ? loaded : nil
     }
 
     func verifySessionUnchanged(captured: AppActorScreensConfigurationSnapshot) throws {
