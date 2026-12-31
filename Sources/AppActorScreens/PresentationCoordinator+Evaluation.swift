@@ -4,8 +4,21 @@ import Foundation
 extension PresentationCoordinator {
     // MARK: - Shared Selection & Prep
 
+    /// Startup only warms the first placement, without reserving frequency or recording exposure.
+    package func preloadFirstPlacement(preferredLocales: [String]) async {
+        guard let config = configurationProvider() else { return }
+        _ = await prepareSelection(
+            placementKey: nil,
+            preferredLocales: preferredLocales,
+            attributes: [:],
+            deadline: nil,
+            reserveFrequency: false,
+            capturedConfig: config
+        )
+    }
+
     func prepareSelection(
-        placementKey: String,
+        placementKey: String?,
         preferredLocales: [String],
         attributes: [String: JSONValue],
         deadline: TimeInterval?,
@@ -53,7 +66,7 @@ extension PresentationCoordinator {
         case .failure(let error):
             let eligibility = Self.fallbackEligibility(for: error)
             recordFallbackEligibility(eligibility, update: recordEligibility)
-            if eligibility == .unavailable {
+            if eligibility == .unavailable, let placementKey {
                 return await tryOfflineFallback(
                     placementKey: placementKey,
                     preferredLocales: effectiveLocales,
@@ -65,6 +78,9 @@ extension PresentationCoordinator {
             return .failure(error)
         }
 
+        guard let placementKey = placementKey ?? snapshot.manifest.placements.first?.key else {
+            return .failure(.skipped(reason: "no_campaigns"))
+        }
         let campaigns = snapshot.manifest.placements.first(where: { $0.key == placementKey })?.campaigns ?? []
         let mergedBlocked = await repository.allBlockedRevisionIds(environment: environment)
             .union(snapshot.manifest.blockedRevisionIds.map { $0.lowercased() })
@@ -151,7 +167,8 @@ extension PresentationCoordinator {
             }
 
             let packRemaining = deadlineEnd - monotonicNowProvider()
-            if packRemaining <= 0 {
+            // A manifest timeout can exhaust the network budget. A stale selection only reads local CAS.
+            if !snapshot.isStaleIfError && packRemaining <= 0 {
                 if let reservation {
                     await freqStore.release(reservationId: reservation.reservationId)
                 }
@@ -165,7 +182,8 @@ extension PresentationCoordinator {
                 preferredLocales: effectiveLocales,
                 blockedRevisionIds: mergedBlocked,
                 manifestGeneration: snapshot.manifest.generation,
-                deadline: packRemaining
+                cacheOnly: snapshot.isStaleIfError,
+                deadline: snapshot.isStaleIfError ? nil : packRemaining
             )
 
             switch packResult {

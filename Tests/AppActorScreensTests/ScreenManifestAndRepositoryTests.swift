@@ -1182,6 +1182,85 @@ final class ScreenManifestAndRepositoryTests: XCTestCase {
         XCTAssertFalse(coldRevCBlocked)
     }
 
+    func testExpiredDiskManifestRevalidatesWithSigned304AfterRestart() async throws {
+        let dir = ScreensTestCrypto.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (session, id) = MockURLProtocol.makeSession()
+        defer { MockURLProtocol.unregister(sessionID: id) }
+        let key = Curve25519.Signing.PrivateKey()
+        let keyId = ResponseSignatureVerifier.keyId(for: key.publicKey)
+        let now = MutableBox<TimeInterval>(1_750_000_000)
+        let body = try encodeManifestBody(.init(schemaVersion: 1, environment: .production, generation: 1,
+                                                packBaseUrl: nil, blockedRevisionIds: [], entries: [:], placements: []))
+        let hits = AtomicCounter()
+        MockURLProtocol.register(sessionID: id) { request in
+            let first = hits.increment() == 1
+            let headers = ScreensTestCrypto.signCatalog(privateKey: key, apiKey: self.apiKey, target: self.manifestPath,
+                                                        body: body, signedAt: Int64(now.value), expiresAt: Int64(now.value) + 600)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), first ? nil : headers["ETag"])
+            return first ? (200, headers, [body], 0) : (304, headers, [], 0)
+        }
+        func repository() -> ScreenRepository {
+            ScreenRepository(configurationProvider: { ScreensTestCrypto.makeConfigSnapshot() },
+                             session: session, storageBaseDirectory: dir, v1PublicKey: key.publicKey,
+                             keyring: [keyId: key.publicKey], nowProvider: { now.value })
+        }
+        let original = try await repository().loadManifest(environment: .production).get()
+        now.value = original.expiresAt
+        let refreshed = try await repository().loadManifest(environment: .production).get()
+        XCTAssertFalse(refreshed.contentChanged)
+        XCTAssertEqual(refreshed.expiresAt, now.value + 600)
+        let active = await repository().currentManifest(environment: .production)
+        XCTAssertEqual(active, refreshed)
+        XCTAssertEqual(hits.value, 2)
+    }
+
+    func testBackgroundRefreshSkipsIncompatibleAndMissingPacksButPromotesReadyScreen() async throws {
+        let dir = ScreensTestCrypto.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (session, id) = MockURLProtocol.makeSession()
+        defer { MockURLProtocol.unregister(sessionID: id) }
+        let key = Curve25519.Signing.PrivateKey()
+        let keyId = ResponseSignatureVerifier.keyId(for: key.publicKey)
+        let now: Int64 = 1_750_000_000
+        let ready = ScreensTestCrypto.makeArtifact(language: "en-US", json: Data("{}".utf8))
+        let missing = ScreensTestCrypto.makeArtifact(language: "en-US", json: Data("[]".utf8))
+        let entries = [
+            "ready": ScreensTestCrypto.makeEntry(artifacts: ["en-US": ready.artifact]),
+            "missing": ScreensTestCrypto.makeEntry(revisionId: "missing", artifacts: ["en-US": missing.artifact]),
+            "future": ScreensTestCrypto.makeEntry(revisionId: "future", minSdkVersion: "99.0.0", artifacts: [:]),
+            "unsupported": ScreensTestCrypto.makeEntry(revisionId: "cap", capabilities: ["future@9"], artifacts: [:])
+        ]
+        let body = try encodeManifestBody(.init(schemaVersion: 1, environment: .production, generation: 2,
+            packBaseUrl: "https://cdn.appactor.test", blockedRevisionIds: [], entries: entries, placements: []))
+        let missingHits = AtomicCounter()
+        MockURLProtocol.register(sessionID: id) { request in
+            let path = request.url!.path
+            if path == self.manifestPath {
+                let headers = ScreensTestCrypto.signCatalog(privateKey: key, apiKey: self.apiKey,
+                    target: path, body: body, signedAt: now, expiresAt: now + 600)
+                return (200, headers, [body], 0)
+            }
+            if path.hasSuffix(ready.artifact.r2Key) { return (200, [:], [ready.gzipData], 0) }
+            _ = missingHits.increment()
+            return (404, [:], [], 0)
+        }
+        let config = ScreensTestCrypto.makeConfigSnapshot()
+        let repo = ScreenRepository(configurationProvider: { config }, session: session, storageBaseDirectory: dir,
+                                    v1PublicKey: key.publicKey, keyring: [keyId: key.publicKey], nowProvider: { Double(now) })
+        await repo.triggerBackgroundRefresh(environment: .production, capturedConfig: config, preferredLocales: ["en-US"])
+        for _ in 0..<100 {
+            if await repo.currentManifest(environment: .production) != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let active = await repo.currentManifest(environment: .production)
+        XCTAssertEqual(active?.manifest.generation, 2)
+        XCTAssertEqual(missingHits.value, 1)
+        let pack = try await repo.loadExactPack(for: entries["ready"]!, packBaseUrl: nil,
+                                                environment: .production, preferredLocales: ["en-US"]).get()
+        XCTAssertEqual(pack.source, .cache)
+    }
+
     func testNotModifiedVerifiesMissingPackAndBackgroundRefreshPromotesAutomatically() async throws {
         let tempDir = ScreensTestCrypto.makeTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1477,6 +1556,14 @@ final class ScreenManifestAndRepositoryTests: XCTestCase {
         stage.value = 11
         let gen11Res = await repo.loadManifest(environment: .production, forceRefresh: true, verifyEntryPacks: true, preferredLocales: ["en-US"])
         if case .success = gen11Res { XCTFail("Expected gen 11 to fail cleanly without evicting active gen 10 packs") }
+
+        // Both slots are protected. A verified on-demand pack must still be delivered in memory.
+        let delivered = try await repo.loadExactPack(
+            for: entryA11, packBaseUrl: "https://cdn.appactor.test", environment: .production,
+            preferredLocales: ["en-US"]
+        ).get()
+        XCTAssertEqual(delivered.source, .network)
+        XCTAssertEqual(delivered.jsonData, a11JSON)
 
         let active = await repo.currentManifest(environment: .production)
         XCTAssertEqual(active?.manifest.generation, 10)

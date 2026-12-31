@@ -153,6 +153,7 @@ extension ScreenRepository {
         preferredLocales: [String],
         blockedRevisionIds: Set<String> = [],
         manifestGeneration: Int? = nil,
+        cacheOnly: Bool = false,
         deadline: TimeInterval? = nil
     ) async -> Result<ScreenPackResult, ScreenError> {
         if Task.isCancelled {
@@ -192,6 +193,7 @@ extension ScreenRepository {
             manifestGeneration: manifestGeneration,
             key: key,
             initialConfig: initialConfig,
+            cacheOnly: cacheOnly,
             deadlineInstant: deadlineInstant
         )
     }
@@ -205,6 +207,7 @@ extension ScreenRepository {
         manifestGeneration: Int?,
         key: String,
         initialConfig: AppActorScreensConfigurationSnapshot,
+        cacheOnly: Bool = false,
         deadlineInstant: ContinuousClock.Instant
     ) async -> Result<ScreenPackResult, ScreenError> {
         if Task.isCancelled {
@@ -230,7 +233,7 @@ extension ScreenRepository {
         }
 
         let cache = packCache(for: initialConfig.apiKey, environment: environment)
-        if let cachedJSON = await cache.load(jsonSha256: artifact.jsonSha256) {
+        if let cachedJSON = await cache.load(jsonSha256: artifact.jsonSha256), cachedJSON.count == artifact.jsonBytes {
             if Task.isCancelled {
                 return .failure(.skipped(reason: "cancelled"))
             }
@@ -252,6 +255,9 @@ extension ScreenRepository {
             )
         }
 
+        guard !cacheOnly else {
+            return .failure(.failed("Offline pack unavailable in cache."))
+        }
         guard let packBaseUrl else {
             return .failure(.failed("Manifest missing packBaseUrl for pack download."))
         }
@@ -349,7 +355,8 @@ extension ScreenRepository {
                     environment: environment,
                     preferredLocales: preferredLocales
                 )
-                try await cache.store(jsonData: data, jsonSha256: artifact.jsonSha256, protectedHashes: protectedHashes)
+                // Verification is complete. A full or unwritable CAS must not prevent delivery.
+                try? await cache.store(jsonData: data, jsonSha256: artifact.jsonSha256, protectedHashes: protectedHashes)
                 return data
             }
             inFlightPackTasks[packKey] = (taskID, newTask)
