@@ -86,6 +86,7 @@ public enum ScreenEvent: Sendable, Equatable {
     /// A screen-initiated restore reached a terminal outcome.
     case restore(ScreenRestoreOutcome)
     /// A screen control triggered a custom action with no registered `registerScreenAction` handler.
+    /// This notification never triggers post-action navigation.
     case customAction(name: String, payload: String?)
     /// A registered custom action returned `.completed`.
     case customActionCompleted(name: String, value: String?)
@@ -105,8 +106,14 @@ public struct ScreenActionContext: Sendable, Equatable {
     public let name: String
     /// Identifier of the screen that triggered the action.
     public let screenId: String
-    /// Action parameters declared on the triggering control.
+    /// Action parameters excluding routing metadata.
     public let params: [String: AppActorAttributeValue]
+
+    /// The raw payload string declared on the control, before any JSON decoding.
+    public var payload: String? {
+        guard case .string(let raw) = params["payload"] else { return nil }
+        return raw
+    }
 
     /// Creates a custom action context.
     public init(
@@ -121,6 +128,9 @@ public struct ScreenActionContext: Sendable, Equatable {
 }
 
 /// Result returned by a registered screen custom action handler.
+/// Only `completed` emits `customActionCompleted` and allows navigation to the declared target.
+/// Failures and timeouts emit `customActionFailed`. All other results leave the screen
+/// in place without emitting a `ScreenEvent`.
 public enum ScreenCustomActionResult: Sendable, Equatable {
     /// Action completed successfully, optionally returning a string value.
     case completed(value: String? = nil)

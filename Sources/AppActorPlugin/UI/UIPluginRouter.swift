@@ -369,7 +369,7 @@ final class UIPluginRouter: Sendable {
             let presentationId = self.activePresentationId.withLock { $0 } ?? context.screenId
             let params: [String: UIPluginJSONValue]
             let payloadJSON: String?
-            if context.params.count == 1, case .string(let raw) = context.params["payload"] {
+            if let raw = context.payload {
                 payloadJSON = raw
                 if let data = raw.data(using: .utf8),
                    let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
