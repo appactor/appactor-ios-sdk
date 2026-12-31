@@ -477,19 +477,23 @@ extension ScreenPresentationSession {
         }
     }
 
+    enum CustomActionOutcome {
+        case unregistered
+        case suppressed
+        case handled(ActionResultStatus)
+    }
+
     /// Runs a registered ordinary custom action under the strict 15s timeout and `(presentationId, callId)` correlation.
     func performCustomAction(
         name: String,
         params: [String: JSONValue],
         sourceNodeId: String? = nil
-    ) async -> Bool {
-        guard !isDismissed,
-              let handler = actionRegistry.customActionHandler(named: name) else {
-            return false
-        }
+    ) async -> CustomActionOutcome {
+        guard !isDismissed else { return .suppressed }
         if let sourceNodeId, inFlightNodeIds.contains(sourceNodeId) {
-            return true
+            return .suppressed
         }
+        guard let handler = actionRegistry.customActionHandler(named: name) else { return .unregistered }
         let callId = UUID().uuidString
         let screenId = activeScreen?.id ?? flow.entry
         let correlationContext = ScreenCustomActionContext(
@@ -574,11 +578,14 @@ extension ScreenPresentationSession {
 
         switch outcome {
         case .completed(let result):
-            if !completeCustomAction(result),
-               let removed = pendingCustomActions.removeValue(forKey: callId),
+            if completeCustomAction(result) {
+                return .handled(result.status)
+            }
+            if let removed = pendingCustomActions.removeValue(forKey: callId),
                let nodeId = removed.sourceNodeId {
                 inFlightNodeIds.remove(nodeId)
             }
+            return .suppressed
         case .timedOut:
             if let removed = pendingCustomActions.removeValue(forKey: callId),
                let nodeId = removed.sourceNodeId {
@@ -593,13 +600,14 @@ extension ScreenPresentationSession {
             recordLastAction("customAction timeout (\(name))")
             onCustomActionResult?(timeoutResult)
             emitEvent(.customActionFailed(name: name, message: timeoutResult.errorDescription))
+            return .handled(.failed)
         case .cancelled:
             if let removed = pendingCustomActions.removeValue(forKey: callId),
                let nodeId = removed.sourceNodeId {
                 inFlightNodeIds.remove(nodeId)
             }
+            return .suppressed
         }
-        return true
     }
 
     /// Validates and commits a custom action result strictly by `(presentationId, callId)`, active pending state,
@@ -627,7 +635,7 @@ extension ScreenPresentationSession {
             emitEvent(.customActionCompleted(name: result.actionName, value: result.value?.stringValue))
         case .failed:
             emitEvent(.customActionFailed(name: result.actionName, message: result.errorDescription))
-        default:
+        case .cancelled, .denied, .restricted, .unavailable, .ignored:
             break
         }
         return true

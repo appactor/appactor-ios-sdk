@@ -20,8 +20,8 @@ extension ScreenPresentationSession {
             suppressedStaleActionCount += 1
             return
         }
-        let actionType = action.objectValue?["type"]?.stringValue
-        if actionType == "navigate" {
+        let requiresGates = ScreenActionEvent.requiresGateValidation(action.objectValue)
+        if requiresGates {
             guard !isDismissed else { return }
             let validation = validateCurrentScreenGates(publishErrors: true, announceFailure: true)
             if !validation.isValid {
@@ -34,7 +34,7 @@ extension ScreenPresentationSession {
             await defaultRouter?.dispatch(
                 action,
                 sourceNodeId: sourceNodeId,
-                gatesAlreadyValidated: actionType == "navigate"
+                gatesAlreadyValidated: requiresGates
             )
         }
     }

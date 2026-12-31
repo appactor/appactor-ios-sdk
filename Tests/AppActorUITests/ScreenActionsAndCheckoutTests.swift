@@ -52,9 +52,10 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
 
         // Ordinary custom action times out cleanly and releases button in-flight guard.
         await session.dispatchAction(
-            .object(["type": .string("customAction"), "name": .string("slow")]),
+            .object(["type": .string("customAction"), "name": .string("slow"), "screen": .string("other")]),
             sourceNodeId: "btn-slow"
         )
+        XCTAssertEqual(session.activeScreen?.id, "home")
         XCTAssertFalse(session.inFlightNodeIds.contains("btn-slow"))
         XCTAssertEqual(session.lastCustomActionResult?.status, .failed)
         XCTAssertEqual(completedResults.count, 1)
@@ -67,6 +68,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
 
         // Wait for late handler result and ensure it is suppressed with zero second transition/callback.
         try await Task.sleep(for: .milliseconds(260))
+        XCTAssertEqual(session.activeScreen?.id, "home")
         XCTAssertEqual(completedResults.count, 1)
         XCTAssertEqual(capturedEvents.count, 1)
         XCTAssertEqual(session.lastCustomActionResult?.status, .failed)
@@ -145,25 +147,46 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
     }
 
     @MainActor
+    func testOnlyCompletedCustomActionNavigatesAndRequestsFlows() async throws {
+        let flow = Self.makeFlow(screens: [ResolvedScreen(id: "start"), ResolvedScreen(id: "next")])
+        let cases: [(ScreenCustomActionResult, [ScreenEvent])] = [
+            (.completed(value: "ok"), [.customActionCompleted(name: "sync", value: "ok")]),
+            (.failed(message: "error"), [.customActionFailed(name: "sync", message: "error")]),
+            (.cancelled, []), (.denied, []), (.restricted, []), (.unavailable, []), (.ignored, [])
+        ]
+        for (result, expectedEvents) in cases {
+            let registry = ScreenActionRegistry()
+            registry.registerScreenAction(name: "sync") { context in
+                XCTAssertEqual(context.payload, "hello")
+                XCTAssertEqual(context.params, ["payload": .string("hello")])
+                return result
+            }
+            var events: [ScreenEvent] = []
+            let session = try ScreenPresentationSession(
+                flow: flow, actionRegistry: registry, onEvent: { events.append($0) }
+            )
+            let completed = result.actionStatus == .completed
+            for target in ["flow", "screen"] {
+                events.removeAll()
+                await session.dispatchAction(.object([
+                    "type": .string("customAction"), "name": .string("sync"),
+                    "payload": .string("hello"), target: .string("next"), "stack": .string("push")
+                ]), sourceNodeId: "custom-btn")
+                XCTAssertEqual(session.lastCustomActionResult?.status, result.actionStatus)
+                let flowEvents: [ScreenEvent] = completed && target == "flow" ? [.flowRequested(flowId: "next")] : []
+                XCTAssertEqual(events, expectedEvents + flowEvents, "\(result), \(target)")
+                let pushes = completed && target == "screen"
+                XCTAssertEqual(session.navigationState.stack, pushes ? ["start", "next"] : ["start"], "\(result)")
+            }
+        }
+    }
+
+    @MainActor
     func testCustomActionPostActionNavigationGuards() async throws {
         let screens = [
             ResolvedScreen(id: "start", presentation: .fullscreen),
             ResolvedScreen(id: "next", presentation: .fullscreen)
         ]
-
-        // customAction alias navigates after handler completes.
-        let customRegistry = ScreenActionRegistry()
-        customRegistry.registerScreenAction(name: "sync") { _ in .completed(value: "ok") }
-        let customSession = try ScreenPresentationSession(
-            flow: Self.makeFlow(screens: screens),
-            actionRegistry: customRegistry
-        )
-        await customSession.dispatchAction(.object([
-            "type": .string("onAction"),
-            "name": .string("sync"),
-            "screen": .string("next")
-        ]), sourceNodeId: "custom-btn")
-        XCTAssertEqual(customSession.navigationState.stack, ["start", "next"])
 
         // customAction does NOT navigate if dismissed while pending.
         let dismissGate = AsyncGate()
@@ -190,38 +213,35 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertTrue(dismissSession.isDismissed)
         XCTAssertEqual(dismissSession.navigationState.stack, ["start"])
 
-        // Unhandled customAction waits for fallbackHandler before navigating.
-        let fallbackGate = AsyncGate()
+        // Passive listeners and fallback handlers cannot authorize navigation.
+        var events: [ScreenEvent] = []
         var fallbackFinished = false
         let fallbackSession = try ScreenPresentationSession(
             flow: Self.makeFlow(screens: screens),
-            fallbackActionHandler: { _ in
-                await fallbackGate.wait()
-                fallbackFinished = true
-            }
+            fallbackActionHandler: { _ in fallbackFinished = true },
+            onEvent: { events.append($0) }
         )
-        let fallbackTask = Task { @MainActor in
-            await fallbackSession.dispatchAction(.object([
-                "type": .string("action"),
-                "name": .string("unregistered"),
-                "screen": .string("next")
-            ]), sourceNodeId: "fb-btn")
-        }
-        await Task.yield()
-        XCTAssertFalse(fallbackFinished)
-        XCTAssertEqual(fallbackSession.activeScreen?.id, "start")
-        await fallbackGate.open()
-        await fallbackTask.value
+        await fallbackSession.dispatchAction(.object([
+            "type": .string("customAction"),
+            "name": .string("unregistered"),
+            "screen": .string("next")
+        ]), sourceNodeId: "fb-btn")
         XCTAssertTrue(fallbackFinished)
-        XCTAssertEqual(fallbackSession.activeScreen?.id, "next")
+        XCTAssertEqual(events, [.customAction(name: "unregistered", payload: nil)])
+        XCTAssertNil(fallbackSession.lastCustomActionResult)
+        XCTAssertEqual(fallbackSession.activeScreen?.id, "start")
     }
 
     @MainActor
-    func testPostActionNavigationIgnoresUnsatisfiedScreenGates() async throws {
+    func testCustomActionValidatesRequiredFieldsBeforeInvokingHandler() async throws {
         let gatedScreen = ResolvedScreen(
             id: "gated",
             presentation: .fullscreen,
             gates: [
+                .object([
+                    "kind": .string("field"), "name": .string("email"),
+                    "inputType": .string("email"), "required": .bool(true)
+                ]),
                 .object([
                     "kind": .string("choice"),
                     "name": .string("goal"),
@@ -237,26 +257,39 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             ResolvedScreen(id: "next", presentation: .fullscreen)
         ]
 
-        // Direct navigate remains blocked by the unsatisfied required gate.
-        let directNavSession = try ScreenPresentationSession(flow: Self.makeFlow(screens: screens))
-        await directNavSession.dispatchAction(.object([
-            "type": .string("navigate"),
-            "screen": .string("next")
-        ]))
-        XCTAssertEqual(directNavSession.activeScreen?.id, "gated")
-        XCTAssertFalse(directNavSession.validationErrors.isEmpty)
-
         let customRegistry = ScreenActionRegistry()
-        customRegistry.registerScreenAction(name: "sync") { _ in .completed() }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        customRegistry.registerScreenAction(name: "sync") { _ in
+            calls.withLock { $0 += 1 }
+            return .completed()
+        }
+        var events: [ScreenEvent] = []
         let customSession = try ScreenPresentationSession(
             flow: Self.makeFlow(screens: screens),
-            actionRegistry: customRegistry
+            actionRegistry: customRegistry,
+            onEvent: { events.append($0) }
         )
-        await customSession.dispatchAction(.object([
+        let action: JSONValue = .object([
             "type": .string("customAction"),
             "name": .string("sync"),
             "screen": .string("next")
+        ])
+        await customSession.dispatchAction(action)
+        XCTAssertEqual(Set(customSession.validationErrors.keys), ["email", "goal"])
+        XCTAssertEqual(customSession.activeScreen?.id, "gated")
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+
+        customSession.setTextFieldValue("email", value: "user@example.com")
+        await customSession.dispatchAction(.object([
+            "type": .string("customAction"), "name": .string("sync"), "flow": .string("external")
         ]))
+        XCTAssertNotNil(customSession.validationErrors["goal"])
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+        XCTAssertTrue(events.isEmpty)
+
+        customSession.setChoiceSelection("goal", values: ["a"])
+        await customSession.dispatchAction(action)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
         XCTAssertEqual(customSession.activeScreen?.id, "next")
         XCTAssertTrue(customSession.validationErrors.isEmpty)
     }
