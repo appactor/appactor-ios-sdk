@@ -1,3 +1,4 @@
+@_spi(AppActorScreens) import AppActor
 import XCTest
 import CoreGraphics
 import ImageIO
@@ -120,7 +121,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         let extracted = ScreenMediaPreloader.extractEntryScreenMedia(from: flow)
         XCTAssertEqual(
             extracted.imageURLs.map(\.absoluteString),
-            [headerBgURL, headerLeadingURL, bodyBgURL, posterURL, matchImageURL, selectedBgURL, footerImageURL]
+            [headerBgURL, headerLeadingURL, bodyBgURL, matchImageURL, selectedBgURL, footerImageURL]
         )
         XCTAssertEqual(
             extracted.videoURLs.map(\.absoluteString),
@@ -197,7 +198,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
 
     func testVideoCacheDefaultLimitAndPriorityQueueOrderingAndUpgrade() async throws {
         XCTAssertEqual(ScreenVideoCache.defaultMaxCacheBytes, 75 * 1024 * 1024)
-        XCTAssertEqual(ScreenVideoCache.defaultMaxConcurrentDownloads, 2)
+        XCTAssertEqual(ScreenVideoCache.defaultMaxConcurrentDownloads, 3)
 
         let payload = makeFakeMP4(totalBytes: 512)
         let session = makeStubSession()
@@ -205,7 +206,8 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
             directory: tempDir,
             urlSession: session,
             maxCacheBytes: 100 * 1024,
-            maxSingleFileBytes: 4096
+            maxSingleFileBytes: 4096,
+            maxConcurrentDownloads: 2
         )
 
         let slot1URL = URL(string: "https://media.appactor.test/prio-slot1.mp4")!
@@ -311,7 +313,8 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
             directory: poolDir,
             urlSession: session,
             maxCacheBytes: 10 * 1024,
-            maxSingleFileBytes: 4096
+            maxSingleFileBytes: 4096,
+            maxConcurrentDownloads: 2
         )
 
         let urlA = URL(string: "https://media.appactor.test/a.mp4")!
@@ -347,10 +350,12 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         let pathA = try XCTUnwrap(rawPathA)
         let rawPathB = await lruCache.prefetch(url: urlB)
         let pathB = try XCTUnwrap(rawPathB)
+        let playbackFile = await lruCache.acquirePlaybackFile(for: urlA)
+        XCTAssertNotNil(playbackFile)
+
         let now = Date()
         try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-100)], ofItemAtPath: pathA.path)
         try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-50)], ofItemAtPath: pathB.path)
-        await lruCache.pin(urlA)
 
         let rawFileC = await lruCache.prefetch(url: urlC)
         let fileC = try XCTUnwrap(rawFileC)
@@ -376,7 +381,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         XCTAssertNotNil(keptD)
     }
 
-    // MARK: - 3. Entry & Priority Flow Warmup (Image Concurrency <= 6, Sliding 2-Video Window)
+    // MARK: - 3. Entry & Priority Flow Warmup (Image Concurrency <= 6, Sliding 3-Video Window)
 
     func testWarmEntryScreenMediaRespectsReduceMotionCapsConcurrencyAndHandlesErrors() async throws {
         let png = try XCTUnwrap(makeTestPNGData(width: 64, height: 64))
@@ -415,7 +420,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         let videoCache = ScreenVideoCache(directory: tempDir, urlSession: session, maxCacheBytes: 10 * 1024, maxSingleFileBytes: 4096)
 
         // Reduce Motion ON: images warm (max concurrency <= 6), video is skipped, failing image is ignored.
-        await ScreenMediaPreloader.warmEntryScreenMedia(
+        _ = await ScreenMediaPreloader.warmPriorityFlow(
             from: packData,
             imageLoader: imageLoader,
             videoCache: videoCache,
@@ -431,7 +436,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         }
 
         // Reduce Motion OFF: video is prefetched and cached on disk.
-        await ScreenMediaPreloader.warmEntryScreenMedia(
+        _ = await ScreenMediaPreloader.warmPriorityFlow(
             from: packData,
             imageLoader: imageLoader,
             videoCache: videoCache,
@@ -444,7 +449,81 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         XCTAssertNotNil(cachedVideo)
     }
 
-    func testExtractFlowMediaAndWarmPriorityFlowUsesTwoVideoSlidingWindow() async throws {
+    @MainActor
+    func testPlacementAndConcurrentPresentationShareFifteenSecondLimit() {
+        let scheduler = ScreenPreloadScheduler()
+        let start = AppActorClock.monotonicSeconds()
+        let preload = scheduler.beginHighPriorityOperation()
+        let presentation = scheduler.beginHighPriorityOperation()
+        XCTAssertEqual(ScreenMediaPreloader.remainingBudget(nil, since: start), 15, accuracy: 0.1)
+        XCTAssertEqual(ScreenMediaPreloader.remainingBudget(60, since: start), 15, accuracy: 0.1)
+        XCTAssertEqual(ScreenMediaPreloader.remainingBudget(2, since: start), 2, accuracy: 0.1)
+        _ = scheduler.mediaStart(for: "pack", token: preload, startedAt: start - 16)
+        let shared = scheduler.mediaStart(for: "pack", token: presentation, startedAt: start)
+        XCTAssertEqual(ScreenMediaPreloader.remainingBudget(nil, since: start, mediaStart: shared), 0)
+        let other = scheduler.beginHighPriorityOperation()
+        XCTAssertEqual(scheduler.mediaStart(for: "other", token: other, startedAt: start), start)
+        scheduler.cancelHighPriorityOperation(token: preload)
+        XCTAssertEqual(scheduler.mediaStart(for: "pack", token: presentation, startedAt: start), start)
+        scheduler.cancelAll()
+    }
+
+    func testThreeCarouselVideosStartTogetherAndOnlyFirstTwoBlockPresentation() async throws {
+        let videos = (1...3).map { URL(string: "https://vid.appactor.test/page-\($0).mp4")! }
+        let image = URL(string: "https://img.appactor.test/paywall.png")!
+        let gates = videos.map { _ in StubGate() }
+        let imageGate = StubGate()
+        defer {
+            gates.forEach { $0.release() }
+            imageGate.release()
+        }
+        for (url, gate) in zip(videos, gates) {
+            StubMediaURLProtocol.register(url: url, statusCode: 200, contentType: "video/mp4", data: makeFakeMP4(totalBytes: 512), gate: gate)
+        }
+        let png = try XCTUnwrap(makeTestPNGData(width: 32, height: 32))
+        StubMediaURLProtocol.register(url: image, statusCode: 200, contentType: "image/png", data: png, gate: imageGate)
+        let pages = videos.map { url in
+            ScreenNode(type: "Page", child: ScreenNode(type: "Video", properties: ["source": .string(url.absoluteString)]))
+        }
+        let flow = ResolvedFlow(
+            schemaVersion: "1.0", compilerDigest: "digest", minSdkVersion: "1.0.0", capabilities: [],
+            id: "video-pages", language: "en", direction: .ltr, entry: "onboarding",
+            screens: [
+                ResolvedScreen(id: "onboarding", body: ScreenBodySection(child: ScreenNode(type: "Carousel", children: pages))),
+                ResolvedScreen(id: "paywall", body: ScreenBodySection(child: ScreenNode(type: "Image", properties: ["source": .string(image.absoluteString)])))
+            ]
+        )
+        let session = makeStubSession()
+        let loader = ScreenImageLoader(urlSession: session)
+        let cache = ScreenVideoCache(directory: tempDir, urlSession: session)
+        let finished = LockedFlag()
+        let runner = Task {
+            let continuation = await ScreenMediaPreloader.warmPriorityFlow(
+                flow: flow, imageLoader: loader, videoCache: cache, reduceMotion: false,
+                allowInsecureLocalhost: false, deadline: nil
+            )
+            finished.set(true)
+            return continuation
+        }
+        try await waitUntil { videos.allSatisfy { StubMediaURLProtocol.requestCount(for: $0) == 1 } }
+        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: image), 0)
+        gates[1].release()
+        try await waitUntil { StubMediaURLProtocol.requestCount(for: image) == 1 }
+        XCTAssertFalse(finished.get())
+        gates[0].release()
+        try await waitUntil { finished.get() }
+        gates[2].release()
+        imageGate.release()
+        let continuation = await runner.value
+        await continuation?.value
+        for url in videos {
+            let cached = await cache.cachedFileURL(for: url)
+            XCTAssertNotNil(cached)
+        }
+        XCTAssertNotNil(loader.cachedImageSync(for: image, maxPixelSize: 1024))
+    }
+
+    func testExtractFlowMediaAndWarmPriorityFlowWaitsForAllAssetsOnFirstTwoScreens() async throws {
         let png = try XCTUnwrap(makeTestPNGData(width: 32, height: 32))
         let mp4 = makeFakeMP4(totalBytes: 512)
         let entryImg = URL(string: "https://img.appactor.test/flow-entry.png")!
@@ -520,37 +599,25 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
             return continuation
         }
 
-        // V1 and V2 must both start immediately in parallel; V3..V5 must not start yet.
-        try await waitUntil {
-            StubMediaURLProtocol.requestCount(for: videos[0]) == 1 &&
-            StubMediaURLProtocol.requestCount(for: videos[1]) == 1
+        defer {
+            gates.forEach { $0.release() }
+            trailingImgGate.release()
         }
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: videos[2]), 0)
+        try await waitUntil {
+            videos.prefix(3).allSatisfy { StubMediaURLProtocol.requestCount(for: $0) == 1 }
+        }
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: videos[3]), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: videos[4]), 0)
-        XCTAssertFalse(finishedForeground.get())
-
-        // Finishing V1 while V2 is still downloading must immediately launch V3 (sliding window),
-        // while foreground await still waits for V2.
         gates[0].release()
-        try await waitUntil { StubMediaURLProtocol.requestCount(for: videos[2]) == 1 }
-        XCTAssertFalse(finishedForeground.get())
-
-        // Finishing V2 must release warmPriorityFlow immediately even while V3..V5 and trailing image are still in flight.
         gates[1].release()
+        gates[2].release()
+        try await waitUntil {
+            videos.suffix(2).allSatisfy { StubMediaURLProtocol.requestCount(for: $0) == 1 }
+        }
+        XCTAssertFalse(finishedForeground.get(), "The second screen still needs its image")
+        trailingImgGate.release()
+        try await waitUntil { finishedForeground.get() }
         let rawContinuation = await warmupRunner.value
         let continuation = try XCTUnwrap(rawContinuation)
-        XCTAssertTrue(finishedForeground.get())
-        let cachedV1 = await videoCache.cachedFileURL(for: videos[0])
-        let cachedV2 = await videoCache.cachedFileURL(for: videos[1])
-        XCTAssertNotNil(cachedV1)
-        XCTAssertNotNil(cachedV2)
-        // With V2 finished, V4 should promptly enter the freed sliding-window slot.
-        try await waitUntil { StubMediaURLProtocol.requestCount(for: videos[3]) == 1 }
-
-        // Release remaining videos and trailing image and verify continuation warms them all.
-        trailingImgGate.release()
-        gates[2].release()
         gates[3].release()
         gates[4].release()
         await continuation.value
@@ -561,7 +628,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         }
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: entryImg), 1)
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: trailingImg), 1)
-        XCTAssertEqual(StubMediaURLProtocol.maxConcurrentVideoRequests(), 2)
+        XCTAssertEqual(StubMediaURLProtocol.maxConcurrentVideoRequests(), 3)
     }
 
     @MainActor
@@ -620,6 +687,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         try await waitUntil {
             StubMediaURLProtocol.requestCount(for: case1.videos[0]) == 1 &&
             StubMediaURLProtocol.requestCount(for: case1.videos[1]) == 1 &&
+            StubMediaURLProtocol.requestCount(for: case1.videos[2]) == 1 &&
             capturedCancelAll.get() != nil
         }
         let task1 = try XCTUnwrap(capturedCancelAll.get())
@@ -631,7 +699,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         case1.gates.forEach { $0.release() }
         await task1.value
         await returned1?.value
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: case1.videos[2]), 0)
+        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: case1.videos[2]), 1)
 
         // 2. Direct outer caller cancellation cancels the continuation while V1/V2 are in flight.
         let case2 = try makeThreeVideoPack(prefix: "caller-cancel")
@@ -652,6 +720,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         try await waitUntil {
             StubMediaURLProtocol.requestCount(for: case2.videos[0]) == 1 &&
             StubMediaURLProtocol.requestCount(for: case2.videos[1]) == 1 &&
+            StubMediaURLProtocol.requestCount(for: case2.videos[2]) == 1 &&
             capturedCallerCancel.get() != nil
         }
         let task2 = try XCTUnwrap(capturedCallerCancel.get())
@@ -660,7 +729,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         XCTAssertTrue(task2.isCancelled)
         case2.gates.forEach { $0.release() }
         await task2.value
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: case2.videos[2]), 0)
+        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: case2.videos[2]), 1)
 
         // 3. Internal deadline expiry does NOT cancel the continuation.
         let case3 = try makeThreeVideoPack(prefix: "deadline")
@@ -902,9 +971,57 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: imageURL), 1)
     }
 
-    // MARK: - 6. Two-Phase Priority-Lane Preload & URL-Level Image Coalescing
+    // MARK: - 6. Carousel preload and URL-level image coalescing
 
-    func testTwoPhasePriorityLanesIsolateFirstPaintThenRunOrderedImageAndVideoLanes() async throws {
+    @MainActor
+    func testCarouselInitialStateMatchesPresentationAndPreload() throws {
+        let urls = (0..<4).map { URL(string: "https://img.appactor.test/page-\($0).png")! }
+        let pages = urls.map {
+            ScreenNode(type: "Page", child: ScreenNode(type: "Image", properties: ["source": .string($0.absoluteString)]))
+        }
+        let cases: [(Double, Bool, [Int])] = [
+            (2, false, [2, 3]), (1.9, false, [1, 2]), (-1, true, [3, 0]),
+            (1e19, false, [3, 2]), (-1e19, false, [0, 1]), (1e19, true, [0, 1])
+        ]
+        for (initial, loop, expected) in cases {
+            let props: [String: JSONValue] = ["stateVar": .string("slide"), "loop": .bool(loop)]
+            let node = ScreenNode(type: "Carousel", children: pages, properties: props)
+            let flow = ResolvedFlow(
+                schemaVersion: "1.0", compilerDigest: "test", minSdkVersion: "0.0.1",
+                capabilities: [], id: "start", language: "en", direction: .ltr, entry: "root",
+                state: [.init(name: "slide", type: .number, defaultValue: .number(initial))],
+                screens: [ResolvedScreen(id: "root", body: ScreenBodySection(child: node))]
+            )
+            let session = try ScreenPresentationSession(flow: flow)
+            let active = session.activeCarouselPage(key: "pages", pageCount: 4, loop: loop, stateVar: "slide")
+            let plan = ScreenMediaPreloader.extractFlowMedia(from: flow)
+            XCTAssertEqual(active, expected[0])
+            XCTAssertEqual(plan.firstPaintImageURLs, [urls[active]])
+            XCTAssertEqual(Array(plan.entryImageURLs.prefix(plan.priorityImageCount)), expected.map { urls[$0] })
+            XCTAssertEqual(Set(plan.entryImageURLs), Set(urls))
+            XCTAssertEqual(ScreenMediaPreloader.extractEntryScreenMedia(from: flow).imageURLs, plan.entryImageURLs)
+        }
+        XCTAssertEqual(ScreenCarouselMath.initialPage(.nan, count: 4, loop: true), 0)
+        XCTAssertEqual(ScreenCarouselMath.initialPage(-1e19, count: 3, loop: true), 2)
+    }
+
+    func testSameURLPromotesLargerCachedBitmapWithoutDowngrading() async throws {
+        let url = URL(string: "https://img.appactor.test/resized.png")!
+        let png = try XCTUnwrap(makeTestPNGData(width: 480, height: 320))
+        StubMediaURLProtocol.register(url: url, statusCode: 200, contentType: "image/png", data: png)
+        let loader = ScreenImageLoader(urlSession: makeStubSession())
+        let thumbnail = await loader.loadImage(from: url, maxPixelSize: 64)
+        let small = try XCTUnwrap(thumbnail)
+        let preloaded = await loader.loadImage(from: url, maxPixelSize: 512)
+        let large = try XCTUnwrap(preloaded)
+        XCTAssertGreaterThan(large.width, small.width)
+        let hit = try XCTUnwrap(loader.cachedImageSync(for: url, maxPixelSize: 512))
+        XCTAssertTrue(hit.preferredImage(over: small) === large)
+        let smallHit = try XCTUnwrap(loader.cachedImageSync(for: url, maxPixelSize: 64))
+        XCTAssertTrue(smallHit.preferredImage(over: large) === large)
+    }
+
+    func testCarouselWarmsFirstTwoImagesAlongsidePaywallVideoWithoutWaitingForVideo() async throws {
         let png = try XCTUnwrap(makeTestPNGData(width: 32, height: 32))
         let mp4 = makeFakeMP4(totalBytes: 512)
 
@@ -918,9 +1035,8 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         let upsellImg = URL(string: "https://img.appactor.test/upsell.png")!
         let upsellVideo = URL(string: "https://vid.appactor.test/upsell.mp4")!
 
-        func makeCarouselFlow(defaultPage: Int? = nil) -> ResolvedFlow {
-            var carouselProps: [String: JSONValue] = [:]
-            if let defaultPage { carouselProps["defaultPage"] = .int(Int64(defaultPage)) }
+        func makeCarouselFlow(initialPage: Double = 0) -> ResolvedFlow {
+            let carouselProps: [String: JSONValue] = ["stateVar": .string("currentPage")]
             return ResolvedFlow(
                 schemaVersion: "1.0",
                 compilerDigest: "digest",
@@ -930,6 +1046,7 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
                 language: "en",
                 direction: .ltr,
                 entry: "onboarding",
+                state: [StateVarDeclaration(name: "currentPage", type: .number, defaultValue: .number(initialPage))],
                 screens: [
                     ResolvedScreen(
                         id: "onboarding",
@@ -973,31 +1090,32 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
             )
         }
 
-        // Verify FlowMediaPlan partitions and defaultPage clamping.
+        // Use the compiled state variable, including out-of-bounds page defaults.
         let flow = makeCarouselFlow()
         let plan = ScreenMediaPreloader.extractFlowMedia(from: flow)
         XCTAssertEqual(plan.firstPaintImageURLs, [bg, page0])
         XCTAssertEqual(plan.entrySecondaryImageURLs, [page1, page2])
-        XCTAssertEqual(plan.orderedRemainingImageURLs, [page1, page2, paywallBg, paywallPoster, upsellImg])
+        XCTAssertEqual(plan.orderedRemainingImageURLs, [page1, page2, paywallBg, upsellImg])
         XCTAssertEqual(plan.entryImageURLs, [bg, page0, page1, page2])
-        XCTAssertEqual(plan.trailingImageURLs, [paywallBg, paywallPoster, upsellImg])
+        XCTAssertEqual(plan.trailingImageURLs, [paywallBg, upsellImg])
         XCTAssertEqual(plan.videoURLs, [paywallVideo, upsellVideo])
 
-        let clampedPlan = ScreenMediaPreloader.extractFlowMedia(from: makeCarouselFlow(defaultPage: 99))
+        let clampedPlan = ScreenMediaPreloader.extractFlowMedia(from: makeCarouselFlow(initialPage: 99))
         XCTAssertEqual(clampedPlan.firstPaintImageURLs, [bg, page2, page0])
         XCTAssertEqual(clampedPlan.entrySecondaryImageURLs, [page1])
 
-        // Phase 1 holds off BOTH orderedRemainingImageURLs and videoURLs; Phase 2 starts both lanes in flow order.
+        XCTAssertEqual(plan.priorityImageCount, 3)
+        XCTAssertEqual(plan.priorityVideoCount, 0)
+        let thirdGate = StubGate()
         let firstPaintGate = StubGate()
         let secondaryGate = StubGate()
         let paywallVideoGate = StubGate()
         for url in [bg, page0] {
             StubMediaURLProtocol.register(url: url, statusCode: 200, contentType: "image/png", data: png, gate: firstPaintGate)
         }
-        for url in [page1, page2] {
-            StubMediaURLProtocol.register(url: url, statusCode: 200, contentType: "image/png", data: png, gate: secondaryGate)
-        }
-        for url in [paywallBg, paywallPoster, upsellImg] {
+        StubMediaURLProtocol.register(url: page1, statusCode: 200, contentType: "image/png", data: png, gate: secondaryGate)
+        StubMediaURLProtocol.register(url: page2, statusCode: 200, contentType: "image/png", data: png, gate: thirdGate)
+        for url in [paywallBg, upsellImg] {
             StubMediaURLProtocol.register(url: url, statusCode: 200, contentType: "image/png", data: png)
         }
         StubMediaURLProtocol.register(url: paywallVideo, statusCode: 200, contentType: "video/mp4", data: mp4, gate: paywallVideoGate)
@@ -1007,54 +1125,41 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         let imageLoader = ScreenImageLoader(urlSession: session)
         let videoCache = ScreenVideoCache(directory: tempDir, urlSession: session, maxCacheBytes: 100 * 1024, maxSingleFileBytes: 4096)
 
+        let finished = LockedFlag()
+        defer {
+            firstPaintGate.release()
+            secondaryGate.release()
+            thirdGate.release()
+            paywallVideoGate.release()
+        }
         let runner = Task {
-            await ScreenMediaPreloader.warmPriorityFlow(
-                flow: flow,
-                imageLoader: imageLoader,
-                videoCache: videoCache,
-                reduceMotion: false,
-                allowInsecureLocalhost: false,
-                deadline: 10.0
+            let task = await ScreenMediaPreloader.warmPriorityFlow(
+                flow: flow, imageLoader: imageLoader, videoCache: videoCache,
+                reduceMotion: false, allowInsecureLocalhost: false, deadline: 10
             )
+            finished.set(true)
+            return task
         }
-
-        // Phase 1: ONLY bg + page0 start (zero video or off-page contention).
         try await waitUntil {
-            StubMediaURLProtocol.requestCount(for: bg) == 1 &&
-            StubMediaURLProtocol.requestCount(for: page0) == 1
+            [bg, page0, page1, paywallVideo].allSatisfy { StubMediaURLProtocol.requestCount(for: $0) == 1 }
         }
-        try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: page1), 0)
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: page2), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: paywallBg), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: paywallPoster), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: paywallVideo), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: upsellImg), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: upsellVideo), 0)
-
-        // Phase 2: Releasing Phase 1 starts Image Lane (pages 1-2 first) AND Video Lane (ordered videos) concurrently!
         firstPaintGate.release()
-        try await waitUntil {
-            StubMediaURLProtocol.requestCount(for: page1) == 1 &&
-            StubMediaURLProtocol.requestCount(for: page2) == 1 &&
-            StubMediaURLProtocol.requestCount(for: paywallVideo) == 1 &&
-            StubMediaURLProtocol.requestCount(for: upsellVideo) == 1
-        }
-        // Trailing images stay queued strictly behind Screen 0 carousel pages 1-2.
-        try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: paywallBg), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: paywallPoster), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: upsellImg), 0)
-
+        try await waitUntil { StubMediaURLProtocol.requestCount(for: page2) == 1 }
+        XCTAssertFalse(finished.get())
         secondaryGate.release()
+        try await waitUntil { finished.get() }
+        for url in [bg, page0, page1] {
+            XCTAssertTrue(imageLoader.cachedImageSync(for: url, maxPixelSize: 1024)?.exactOrLarger == true)
+        }
+        thirdGate.release()
         paywallVideoGate.release()
         let continuation = await runner.value
         await continuation?.value
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: paywallBg), 1)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: paywallPoster), 1)
+        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: paywallPoster), 0)
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: upsellImg), 1)
 
-        // warmFlowAllMedia follows the exact same Phase 1 gate for a video-bearing entry screen.
         let entryVideoPoster = URL(string: "https://img.appactor.test/entry-vid-poster.png")!
         let entryVideo = URL(string: "https://vid.appactor.test/entry-vid.mp4")!
         let nextImg = URL(string: "https://img.appactor.test/next-screen.png")!
@@ -1079,8 +1184,6 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
                 ])))
             ]
         )
-        let entryPosterGate = StubGate()
-        StubMediaURLProtocol.register(url: entryVideoPoster, statusCode: 200, contentType: "image/png", data: png, gate: entryPosterGate)
         StubMediaURLProtocol.register(url: entryVideo, statusCode: 200, contentType: "video/mp4", data: mp4)
         StubMediaURLProtocol.register(url: nextImg, statusCode: 200, contentType: "image/png", data: png)
         StubMediaURLProtocol.register(url: nextVid, statusCode: 200, contentType: "video/mp4", data: mp4)
@@ -1095,14 +1198,8 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
                 priority: .high
             )
         }
-        try await waitUntil { StubMediaURLProtocol.requestCount(for: entryVideoPoster) == 1 }
-        try await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: entryVideo), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: nextImg), 0)
-        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: nextVid), 0)
-
-        entryPosterGate.release()
         await entryVidRunner.value
+        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: entryVideoPoster), 0)
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: entryVideo), 1)
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: nextImg), 1)
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: nextVid), 1)
@@ -1144,18 +1241,19 @@ final class ScreenMediaPreloadAndCacheTests: XCTestCase {
         XCTAssertNotNil(resizedImage)
         XCTAssertEqual(StubMediaURLProtocol.requestCount(for: heroURL), 1)
 
-        // Verify a larger request does NOT coalesce onto a smaller in-flight bucket.
+        // A larger waiter upgrades the same transfer.
         let upsizeURL = URL(string: "https://img.appactor.test/coalesce-upsize.png")!
         let upsizeGate = StubGate()
         StubMediaURLProtocol.register(url: upsizeURL, statusCode: 200, contentType: "image/png", data: png, gate: upsizeGate)
         let smallTask = Task { await loader.loadImage(from: upsizeURL, maxPixelSize: 1024) }
         try await waitUntil { StubMediaURLProtocol.requestCount(for: upsizeURL) == 1 }
         let largeTask = Task { await loader.loadImage(from: upsizeURL, maxPixelSize: 2048) }
-        try await waitUntil { StubMediaURLProtocol.requestCount(for: upsizeURL) == 2 }
+        try await Task.sleep(nanoseconds: 30_000_000)
         upsizeGate.release()
         let (smallImg, largeImg) = await (smallTask.value, largeTask.value)
         XCTAssertNotNil(smallImg)
         XCTAssertNotNil(largeImg)
+        XCTAssertEqual(StubMediaURLProtocol.requestCount(for: upsizeURL), 1)
     }
 
     // MARK: - Helpers

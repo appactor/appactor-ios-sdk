@@ -99,7 +99,8 @@ private struct ScreenSessionView: View {
     }
 
     var body: some View {
-        flow
+        // Keep lifecycle observation outside the replaceable root screen's .id.
+        ZStack { flow }
             .environment(\.layoutDirection, session.layoutDirection)
             .modifier(ScreenPriceChangeAlertModifier(session: session, isActive: !session.hasNestedSheet))
             #if os(iOS) && canImport(UIKit)
@@ -280,16 +281,33 @@ private struct ScreenPresentationVisibilityObserver: UIViewControllerRepresentab
     }
 
     func updateUIViewController(_ uiViewController: ObserverViewController, context: Context) {
-        uiViewController.session = session
+        if uiViewController.session !== session {
+            uiViewController.session = session
+            uiViewController.claimVisibility()
+        }
         uiViewController.scenePhase = scenePhase
         if uiViewController.needsVerifiedCommitAfterTransition && uiViewController.didAppearInWindow {
-            uiViewController.verifyAndMarkVisibleIfEligible()
+            uiViewController.scheduleVisibilityCheck()
         }
     }
 
     final class ObserverViewController: UIViewController {
         var session: ScreenPresentationSession
         var scenePhase: ScenePhase
+        private let observerID = UUID()
+
+        func claimVisibility() {
+            session.visibilityObserverID = observerID
+        }
+
+        func scheduleVisibilityCheck() {
+            Task { @MainActor [weak self] in
+                guard let self, self.didAppearInWindow, self.needsVerifiedCommitAfterTransition,
+                      self.session.visibilityObserverID == self.observerID, !self.session.isDismissed else { return }
+                self.verifyAndMarkVisibleIfEligible()
+            }
+        }
+
         var didAppearInWindow = false
         var needsVerifiedCommitAfterTransition = false
 
@@ -312,15 +330,16 @@ private struct ScreenPresentationVisibilityObserver: UIViewControllerRepresentab
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            claimVisibility()
             didAppearInWindow = true
             needsVerifiedCommitAfterTransition = true
             if let coordinator = transitionCoordinator {
                 coordinator.animate(alongsideTransition: nil) { [weak self] context in
                     guard !context.isCancelled else { return }
-                    self?.verifyAndMarkVisibleIfEligible()
+                    self?.scheduleVisibilityCheck()
                 }
             } else {
-                verifyAndMarkVisibleIfEligible()
+                scheduleVisibilityCheck()
             }
         }
 
@@ -329,7 +348,12 @@ private struct ScreenPresentationVisibilityObserver: UIViewControllerRepresentab
             didAppearInWindow = false
             needsVerifiedCommitAfterTransition = false
             if !isBeingDismissed && !isMovingFromParent && !session.hasNestedSheet {
-                session.setCovered(true)
+                // UIKit can call this from inside SwiftUI's update transaction.
+                Task { @MainActor [weak self, session, observerID] in
+                    guard let self, !self.didAppearInWindow, session.visibilityObserverID == observerID,
+                          !session.isDismissed, !session.hasNestedSheet else { return }
+                    session.setCovered(true)
+                }
             }
         }
 
@@ -338,12 +362,13 @@ private struct ScreenPresentationVisibilityObserver: UIViewControllerRepresentab
             didAppearInWindow = false
             needsVerifiedCommitAfterTransition = false
             if isBeingDismissed || isMovingFromParent {
-                session.setVisible(false)
-                if presentedViewController == nil && !session.isDismissed {
-                    Task { @MainActor [session] in
-                        guard !session.isDismissed else { return }
-                        await session.dismiss(reason: .userDismissed)
-                    }
+                let shouldDismiss = presentedViewController == nil
+                Task { @MainActor [weak self, session, observerID] in
+                    guard session.visibilityObserverID == observerID, self?.didAppearInWindow != true,
+                          !session.isDismissed else { return }
+                    session.visibilityObserverID = nil
+                    session.setVisible(false)
+                    if shouldDismiss { await session.dismiss(reason: .userDismissed) }
                 }
             }
         }

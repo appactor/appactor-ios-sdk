@@ -30,7 +30,8 @@ final class ScreenTelemetryFlushController: Sendable {
     }
 
     private let flushHandler: @Sendable (FlushMode) async -> Void
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    // The opaque notification token is installed and detached only under this lock.
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
     #if canImport(Network)
     private let monitorQueue = DispatchQueue(label: "com.appactor.screens.telemetry.path-monitor")
     #endif
@@ -84,7 +85,7 @@ final class ScreenTelemetryFlushController: Sendable {
         ) { [weak self] _ in
             self?.handleDidEnterBackground()
         }
-        let keepObserver = state.withLock { s -> Bool in
+        let keepObserver = state.withLockUnchecked { s -> Bool in
             guard !s.isStopped else { return false }
             s.observer = observer
             return true
@@ -114,7 +115,7 @@ final class ScreenTelemetryFlushController: Sendable {
 
     /// Stops observers and cancels pending flush tasks.
     func stop() {
-        let resources = state.withLock { s -> (
+        let resources = state.withLockUnchecked { s -> (
             observer: NSObjectProtocol?,
             monitor: AnyObject?,
             tasks: [Task<Void, Never>]

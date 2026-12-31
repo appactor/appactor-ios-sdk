@@ -40,12 +40,8 @@ extension ScreenPresentationSession {
         if let saved = carouselPageIndices[key] {
             return ScreenCarouselMath.normalizePage(saved, count: pageCount, loop: loop)
         }
-        if let stateVar, !stateVar.isEmpty,
-           let raw = stateStore.get(stateVar)?.numberValue,
-           raw.isFinite {
-            return ScreenCarouselMath.normalizePage(Int(raw.rounded(.towardZero)), count: pageCount, loop: loop)
-        }
-        return 0
+        let value = stateVar.flatMap { stateStore.get($0)?.numberValue }
+        return ScreenCarouselMath.initialPage(value, count: pageCount, loop: loop)
     }
 
     /// Updates a `Carousel`'s active page index respecting `loop`, preserving it across redraws and Back navigation.

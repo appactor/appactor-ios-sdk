@@ -333,12 +333,17 @@ actor ScreenImageLoader {
     struct SyncCacheHit: Sendable {
         let image: CGImage
         let exactOrLarger: Bool
+
+        /// The URL can stay unchanged while layout requests a larger bitmap.
+        func preferredImage(over current: CGImage?) -> CGImage {
+            guard let current else { return image }
+            return max(image.width, image.height) > max(current.width, current.height) ? image : current
+        }
     }
 
     private struct InFlightEntry {
         let id: UUID
-        let urlKey: String
-        let bucketedSize: Int
+        var bucketedSize: Int
         let task: Task<Void, Never>
         var waiters: [UUID: CheckedContinuation<CGImage?, Never>] = [:]
         var pendingWaiters: Set<UUID> = []
@@ -403,18 +408,19 @@ actor ScreenImageLoader {
         }
         let urlKey = url.absoluteString
         let bucketedSize = Self.bucketPixelSize(maxPixelSize)
-        let cacheKey = "\(urlKey)|\(bucketedSize)"
+        // One transfer per URL. A larger waiter upgrades the decode target in place.
+        let cacheKey = urlKey
 
         if let hit = cachedImageSync(for: url, maxPixelSize: maxPixelSize), hit.exactOrLarger {
             return hit.image
         }
 
-        if let joinedKey = findCoalescibleInFlightKey(cacheKey: cacheKey, urlKey: urlKey, bucketedSize: bucketedSize),
-           var existing = inFlight[joinedKey] {
+        if var existing = inFlight[cacheKey] {
+            existing.bucketedSize = max(existing.bucketedSize, bucketedSize)
             let waiterID = UUID()
             existing.pendingWaiters.insert(waiterID)
-            inFlight[joinedKey] = existing
-            return await awaitEntry(cacheKey: joinedKey, entryID: existing.id, waiterID: waiterID)
+            inFlight[cacheKey] = existing
+            return await awaitEntry(cacheKey: cacheKey, entryID: existing.id, waiterID: waiterID)
         }
 
         let session = self.session
@@ -422,34 +428,32 @@ actor ScreenImageLoader {
         let entryID = UUID()
         let waiterID = UUID()
         let task = Task.detached(priority: .userInitiated) { [weak self] in
-            let image: CGImage?
+            let bytes: Data?
             if Task.isCancelled {
-                image = nil
+                bytes = nil
             } else if url.scheme?.lowercased() == "data" {
-                if let decoded = ScreenImageValidation.decodeStaticDataURI(url), !Task.isCancelled {
-                    image = ScreenImageValidation.downsampleImage(data: decoded, maxPixelSize: bucketedSize)
-                } else {
-                    image = nil
-                }
+                bytes = ScreenImageValidation.decodeStaticDataURI(url)
             } else if ScreenImageValidation.isAllowedImageURL(url, allowInsecureLocalhost: allowInsecureLocalhost) {
                 let downloader = BoundedImageDownloader(
                     maxBytes: ScreenImageValidation.maxImageBytes,
                     allowInsecureLocalhost: allowInsecureLocalhost
                 )
-                if let bytes = await downloader.fetch(url: url, session: session), !Task.isCancelled {
-                    image = ScreenImageValidation.downsampleImage(data: bytes, maxPixelSize: bucketedSize)
-                } else {
-                    image = nil
-                }
+                bytes = await downloader.fetch(url: url, session: session)
             } else {
-                image = nil
+                bytes = nil
             }
-            await self?.completeEntry(cacheKey: cacheKey, urlKey: url.absoluteString, bucketedSize: bucketedSize, entryID: entryID, image: image)
+
+            while !Task.isCancelled, let size = await self?.decodeSize(for: urlKey, id: entryID) {
+                let image = bytes.flatMap { ScreenImageValidation.downsampleImage(data: $0, maxPixelSize: size) }
+                // If the size changed during decoding, reuse these bytes before releasing waiters.
+                if await self?.completeEntry(urlKey: urlKey, bucketedSize: size, entryID: entryID, image: image) != false {
+                    break
+                }
+            }
         }
 
         inFlight[cacheKey] = InFlightEntry(
             id: entryID,
-            urlKey: urlKey,
             bucketedSize: bucketedSize,
             task: task,
             waiters: [:],
@@ -459,22 +463,11 @@ actor ScreenImageLoader {
         return await awaitEntry(cacheKey: cacheKey, entryID: entryID, waiterID: waiterID)
     }
 
-    private func findCoalescibleInFlightKey(cacheKey: String, urlKey: String, bucketedSize: Int) -> String? {
-        if inFlight[cacheKey] != nil {
-            return cacheKey
-        }
-        var bestKey: String?
-        var bestSize = Int.max
-        for (key, entry) in inFlight where entry.urlKey == urlKey && entry.bucketedSize >= bucketedSize {
-            if entry.bucketedSize < bestSize {
-                bestSize = entry.bucketedSize
-                bestKey = key
-            }
-        }
-        return bestKey
+    private func decodeSize(for urlKey: String, id: UUID) -> Int? {
+        guard let entry = inFlight[urlKey], entry.id == id else { return nil }
+        return entry.bucketedSize
     }
 
-    /// Prefetches static images into the cache.
     func prefetch(urls: [URL], maxConcurrency: Int = 4, maxPixelSize: Int = 1024) async {
         guard !urls.isEmpty, maxConcurrency > 0 else { return }
         var seen = Set<URL>()
@@ -532,7 +525,7 @@ actor ScreenImageLoader {
             if Task.isCancelled {
                 continuation.resume(returning: nil)
             } else {
-                continuation.resume(returning: memoryCache.object(forKey: cacheKey as NSString)?.image)
+                continuation.resume(returning: latestByURLCache.object(forKey: cacheKey as NSString)?.image)
             }
             return
         }
@@ -575,11 +568,11 @@ actor ScreenImageLoader {
         }
     }
 
-    private func completeEntry(cacheKey: String, urlKey: String, bucketedSize: Int, entryID: UUID, image: CGImage?) {
-        guard inFlight[cacheKey]?.id == entryID,
-              let entry = inFlight.removeValue(forKey: cacheKey) else {
-            return
-        }
+    private func completeEntry(urlKey: String, bucketedSize: Int, entryID: UUID, image: CGImage?) -> Bool {
+        guard let entry = inFlight[urlKey], entry.id == entryID else { return true }
+        guard entry.bucketedSize == bucketedSize else { return false }
+        inFlight.removeValue(forKey: urlKey)
+        let cacheKey = "\(urlKey)|\(bucketedSize)"
         if let image {
             let box = CGImageBox(image, bucketedSize: bucketedSize)
             if memoryCache.object(forKey: cacheKey as NSString) == nil {
@@ -593,6 +586,7 @@ actor ScreenImageLoader {
         for continuation in entry.waiters.values {
             continuation.resume(returning: image)
         }
+        return true
     }
 
     private static func bucketPixelSize(_ raw: Int) -> Int {
@@ -683,7 +677,8 @@ struct ScreenAsyncStaticImage<Placeholder: View>: View {
         let maxPx = ScreenImageValidation.targetMaxPixelSize(pointSize: targetPointSize, scale: displayScale)
         let parsedURL = urlString.flatMap(URL.init(string:))
         let syncHit = parsedURL.flatMap { loader.cachedImageSync(for: $0, maxPixelSize: maxPx) }
-        let displayedImage: CGImage? = (loadedURLString == urlString ? loadedImage : nil) ?? syncHit?.image
+        let current = loadedURLString == urlString ? loadedImage : nil
+        let displayedImage = syncHit?.preferredImage(over: current) ?? current
         let requestKey = "\(urlString ?? "")|\(maxPx)"
 
         Group {
@@ -714,8 +709,9 @@ struct ScreenAsyncStaticImage<Placeholder: View>: View {
                 return
             }
             if let hit = loader.cachedImageSync(for: url, maxPixelSize: maxPx) {
-                if loadedURLString != urlString || loadedImage == nil {
-                    loadedImage = hit.image
+                let preferred = hit.preferredImage(over: loadedURLString == urlString ? loadedImage : nil)
+                if loadedImage !== preferred || loadedURLString != urlString {
+                    loadedImage = preferred
                     loadedURLString = urlString
                 }
                 if hit.exactOrLarger {

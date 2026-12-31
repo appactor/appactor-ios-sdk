@@ -38,6 +38,21 @@ final class PreviewEntryPointTests: XCTestCase {
     }
 
     @MainActor
+    func testResetRejectsLatePreviewWithoutCancellingNextPreview() {
+        let ui = AppActorUI(configurationProvider: { nil })
+        let scheduler = ui.preloadScheduler
+        let previous = scheduler.beginHighPriorityOperation()
+        XCTAssertTrue(ui.canContinuePreview(previous))
+        ui.reset()
+        XCTAssertFalse(ui.canContinuePreview(previous))
+        let next = scheduler.beginHighPriorityOperation()
+        XCTAssertFalse(ui.canContinuePreview(previous))
+        XCTAssertTrue(ui.canContinuePreview(next))
+        scheduler.cancelHighPriorityOperation(token: next)
+        XCTAssertFalse(ui.canContinuePreview(next))
+    }
+
+    @MainActor
     func testPreparePreviewRejectsInvalidURLAndIsolatedSessionEmitsZeroImpression() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("AppActorPreviewTests-\(UUID().uuidString)", isDirectory: true)

@@ -222,14 +222,14 @@ public final class AppActorUI {
     /// - Parameters:
     ///   - placementKey: Placement identifier to evaluate.
     ///   - attributes: Targeting attributes evaluated locally against placement rules.
-    ///   - deadline: Optional timeout in seconds for the network fetch.
+    ///   - deadline: Total timeout for resolution and the first two pages, capped at 15 seconds.
     /// - Returns: `.success` when ready, or `.failure` with a `ScreenError` (such as `.notConfigured`, `.timeout`, or `.skipped`).
     public func preloadPlacement(
         _ placementKey: String,
         attributes: [String: AppActorAttributeValue] = [:],
         deadline: TimeInterval? = nil
     ) async -> Result<Void, ScreenError> {
-        let startedAt = ProcessInfo.processInfo.systemUptime
+        let startedAt = AppActorClock.monotonicSeconds()
         let preferredLocales = configuration.preferredLocalesProvider()
         let preToken = preloadScheduler.beginHighPriorityOperation()
         await ensureRuntimeReady()
@@ -254,7 +254,7 @@ public final class AppActorUI {
             placementKey: placementKey,
             preferredLocales: preferredLocales,
             attributes: attributes.jsonDictionary,
-            deadline: deadline
+            deadline: ScreenMediaPreloader.remainingBudget(deadline, since: startedAt)
         )
         switch result {
         case .failure(let error):
@@ -268,8 +268,8 @@ public final class AppActorUI {
             )
             return .failure(error.uiError)
         case .success(let pack):
-            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedAt)
-            let remainingBudget = deadline.map { max(0, $0 - elapsed) }
+            let mediaStart = preloadScheduler.mediaStart(for: pack.jsonSha256, token: opToken, startedAt: startedAt)
+            let remainingBudget = ScreenMediaPreloader.remainingBudget(deadline, since: startedAt, mediaStart: mediaStart)
             let continuationTask = await ScreenMediaPreloader.warmPriorityFlow(
                 from: pack.jsonData,
                 imageLoader: imageLoader,
@@ -291,7 +291,7 @@ public final class AppActorUI {
             } else {
                 manifestGen = await coordinator.cachedManifestPlacementKeys()?.generation
             }
-            let shouldRecordWarmed = !Task.isCancelled && (remainingBudget.map { $0 > 0 } ?? true)
+            let shouldRecordWarmed = !Task.isCancelled && remainingBudget > 0
             preloadScheduler.finishHighPriorityOperation(
                 token: opToken,
                 continuationTask: continuationTask,
@@ -334,7 +334,7 @@ public final class AppActorUI {
     ///   - placementKey: Placement identifier to evaluate.
     ///   - presenter: Optional UIKit view controller to present from. Uses the active key window's top controller when `nil`.
     ///   - attributes: Targeting attributes evaluated locally against placement rules.
-    ///   - deadline: Optional timeout in seconds for resolving the placement.
+    ///   - deadline: Total timeout for resolution and the first two pages, capped at 15 seconds.
     ///   - animated: Whether to animate the modal presentation.
     ///   - dismissOnPurchase: When `true` (default), auto-dismisses after a successful or queued purchase, or a successful restore with active entitlements.
     ///   - onEvent: Optional main-actor callback receiving lifecycle, purchase, restore, and action events.
@@ -472,6 +472,7 @@ public final class AppActorUI {
         dismissOnPurchase: Bool = true,
         onEvent: (@MainActor (ScreenEvent) -> Void)? = nil
     ) async -> Result<ScreenPresentationSession, AppActorScreens.ScreenError> {
+        let startedAt = AppActorClock.monotonicSeconds()
         let preferredLocales = configuration.preferredLocalesProvider()
         let preToken = preloadScheduler.beginHighPriorityOperation()
         await ensureRuntimeReady()
@@ -496,7 +497,7 @@ public final class AppActorUI {
             placementKey: placementKey,
             preferredLocales: preferredLocales,
             attributes: attributes,
-            deadline: deadline
+            deadline: ScreenMediaPreloader.remainingBudget(deadline, since: startedAt)
         )
         switch result {
         case .failure(let error):
@@ -546,21 +547,29 @@ public final class AppActorUI {
                 } else {
                     manifestGen = await coordinator.cachedManifestPlacementKeys()?.generation
                 }
-                let imageLoader = self.imageLoader
-                let videoCache = self.videoCache
-                let reduceMotion = self.reduceMotionProvider()
-                let allowInsecureLocalhost = self.configuration.allowInsecureLocalhost
-                let warmupTask = Task<Void, Never>(priority: .utility) {
-                    await ScreenMediaPreloader.warmFlowAllMedia(
-                        flow: flow,
-                        imageLoader: imageLoader,
-                        videoCache: videoCache,
-                        reduceMotion: reduceMotion,
-                        allowInsecureLocalhost: allowInsecureLocalhost,
-                        priority: .high
-                    )
-                }
                 let scheduler = self.preloadScheduler
+                let mediaStart = scheduler.mediaStart(for: prepared.pack.jsonSha256, token: opToken, startedAt: startedAt)
+                let warmupTask = await ScreenMediaPreloader.warmPriorityFlow(
+                    flow: flow,
+                    imageLoader: imageLoader,
+                    videoCache: videoCache,
+                    reduceMotion: reduceMotionProvider(),
+                    allowInsecureLocalhost: configuration.allowInsecureLocalhost,
+                    deadline: ScreenMediaPreloader.remainingBudget(deadline, since: startedAt, mediaStart: mediaStart),
+                    onContinuationStarted: { task in
+                        scheduler.trackHighPriorityTask(token: opToken, task: task)
+                    }
+                )
+                guard !Task.isCancelled, scheduler.isCurrent(opToken) else {
+                    warmupTask?.cancel()
+                    scheduler.cancelHighPriorityOperation(
+                        token: opToken,
+                        scheduleBackgroundWhenIdle: canResumeBackground,
+                        backgroundContextProvider: bgProvider
+                    )
+                    await prepared.cancel()
+                    return .failure(.skipped(reason: "Presentation cancelled"))
+                }
                 session.onTerminalCleanup = { [weak scheduler] in
                     scheduler?.cancelHighPriorityOperation(
                         token: opToken,
@@ -591,6 +600,15 @@ public final class AppActorUI {
                 return .failure(.failed("Failed to decode resolved flow: \(error.localizedDescription)"))
             }
         }
+    }
+
+    /// Reset and reconfiguration invalidate pending previews, including during JSON decoding.
+    internal func canContinuePreview(_ token: ScreenPreloadScheduler.OperationToken) -> Bool {
+        guard !Task.isCancelled, preloadScheduler.isCurrent(token) else {
+            preloadScheduler.cancelHighPriorityOperation(token: token)
+            return false
+        }
+        return true
     }
 
     internal func preparePreviewSession(
@@ -626,6 +644,7 @@ public final class AppActorUI {
             return .failure(.failed("Invalid preview token or URL."))
         }
         let result = await repository.resolvePreview(token: token, deadline: deadline)
+        guard canContinuePreview(opToken) else { return .failure(.skipped(reason: "cancelled")) }
         switch result {
         case .failure(let error):
             preloadScheduler.finishHighPriorityOperation(
@@ -639,6 +658,7 @@ public final class AppActorUI {
         case .success(let packResult):
             do {
                 let flow = try await Self.decodeFlow(packResult.jsonData)
+                guard canContinuePreview(opToken) else { return .failure(.skipped(reason: "cancelled")) }
                 let fallback = actionHandler
                 let configProvider = self.configurationProvider
                 let countryProvider = self.configuration.countryProvider
@@ -698,6 +718,7 @@ public final class AppActorUI {
                 trackActiveSession(session)
                 return .success(session)
             } catch {
+                guard canContinuePreview(opToken) else { return .failure(.skipped(reason: "cancelled")) }
                 preloadScheduler.finishHighPriorityOperation(
                     token: opToken,
                     continuationTask: nil,

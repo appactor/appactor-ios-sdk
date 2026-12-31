@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.18
+
+- Build the iOS telemetry observer in Swift 6 language mode.
+- Use the SDK’s continuous clock for media deadlines and reject pending previews after a reset.
+- Match carousel preload order to the initial state and handle page values outside the integer range.
+- Refresh resized images from higher-resolution cache entries and protect video files from eviction during playback setup.
+- Preload the first two pages alongside a later video, with a shared 15-second wait limit for placement resolution and media. Remaining downloads continue in the background.
+- Share in-flight image requests across sizes and play cached videos without downloading poster images.
+- Keep the presentation active when navigation replaces the root screen and defer visibility changes until SwiftUI finishes updating.
+
 ## 0.1.17
 
 - Limited video players to active content and nearby pages, restored audio sessions, and disabled external video playback.

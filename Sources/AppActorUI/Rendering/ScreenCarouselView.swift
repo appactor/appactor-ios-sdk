@@ -43,11 +43,26 @@ enum ScreenCarouselMath {
     static let defaultDotSpacing: CGFloat = 16
     static let defaultIndicatorHeight: CGFloat = 24
 
+    /// Resolve a numeric flow variable identically during preload and presentation.
+    /// Truncate before wrapping and only convert to Int after bounding the value.
+    static func initialPage(_ value: Double?, count: Int, loop: Bool) -> Int {
+        guard count > 0, let value, value.isFinite else { return 0 }
+        let page = value.rounded(.towardZero)
+        if loop {
+            let remainder = page.truncatingRemainder(dividingBy: Double(count))
+            return normalizePage(Int(remainder), count: count, loop: true)
+        }
+        if page <= 0 { return 0 }
+        if page >= Double(count) { return count - 1 }
+        return Int(page)
+    }
+
     /// Normalizes a page index within `0..<count`, wrapping around when `loop` is `true`.
     static func normalizePage(_ page: Int, count: Int, loop: Bool) -> Int {
         guard count > 0 else { return 0 }
         if loop {
-            return ((page % count) + count) % count
+            let remainder = page % count
+            return remainder < 0 ? remainder + count : remainder
         }
         return max(0, min(count - 1, page))
     }

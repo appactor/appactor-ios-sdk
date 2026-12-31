@@ -44,6 +44,17 @@ final class ScreenPreloadScheduler {
     private(set) var generation: UInt64 = 0
     private(set) var activeHighPriorityIDs: Set<UUID> = []
     private var highPriorityTasks: [UUID: Task<Void, Never>] = [:]
+    // Share the original 15-second window when presentation joins a still-running preload.
+    private var packStarts: [UUID: (hash: String, start: TimeInterval)] = [:]
+
+    func mediaStart(for hash: String, token: OperationToken, startedAt: TimeInterval) -> TimeInterval {
+        guard isCurrent(token), !hash.isEmpty else {
+            return startedAt
+        }
+        packStarts[token.id] = (hash, startedAt)
+        return packStarts.values.filter { $0.hash == hash }.map(\.start).min() ?? startedAt
+    }
+
     private(set) var backgroundTask: Task<Void, Never>?
     private var backgroundRunID: UUID?
     private(set) var warmedManifestGeneration: Int?
@@ -60,9 +71,13 @@ final class ScreenPreloadScheduler {
         return OperationToken(id: id, generation: generation)
     }
 
+    func isCurrent(_ token: OperationToken) -> Bool {
+        token.generation == generation && activeHighPriorityIDs.contains(token.id)
+    }
+
     /// Tracks a task for an active preload.
     func trackHighPriorityTask(token: OperationToken, task: Task<Void, Never>) {
-        guard token.generation == generation, activeHighPriorityIDs.contains(token.id) else {
+        guard isCurrent(token) else {
             task.cancel()
             return
         }
@@ -81,13 +96,14 @@ final class ScreenPreloadScheduler {
         scheduleBackgroundWhenIdle: Bool,
         backgroundContextProvider: (() -> BackgroundWarmupContext?)? = nil
     ) {
-        guard token.generation == generation, activeHighPriorityIDs.contains(token.id) else {
+        guard isCurrent(token) else {
             continuationTask?.cancel()
             return
         }
         guard let continuationTask else {
             highPriorityTasks.removeValue(forKey: token.id)
             activeHighPriorityIDs.remove(token.id)
+            packStarts[token.id] = nil
             recordWarmedPlacement(key: warmedPlacementKey, manifestGeneration: manifestGeneration)
             if scheduleBackgroundWhenIdle && activeHighPriorityIDs.isEmpty {
                 scheduleBackgroundIfPossible(contextProvider: backgroundContextProvider)
@@ -119,6 +135,7 @@ final class ScreenPreloadScheduler {
     ) {
         guard token.generation == generation else { return }
         let task = highPriorityTasks.removeValue(forKey: token.id)
+        packStarts[token.id] = nil
         guard activeHighPriorityIDs.remove(token.id) != nil else {
             task?.cancel()
             return
@@ -209,6 +226,7 @@ final class ScreenPreloadScheduler {
         backgroundRunID = nil
         highPriorityTasks.removeAll()
         activeHighPriorityIDs.removeAll()
+        packStarts.removeAll()
         warmedManifestGeneration = nil
         warmedPlacementKeys.removeAll()
 
@@ -278,11 +296,12 @@ final class ScreenPreloadScheduler {
         scheduleBackgroundWhenIdle: Bool,
         backgroundContextProvider: (() -> BackgroundWarmupContext?)?
     ) {
-        guard generation == token.generation, activeHighPriorityIDs.contains(token.id) else {
+        guard isCurrent(token) else {
             return
         }
         highPriorityTasks.removeValue(forKey: token.id)
         activeHighPriorityIDs.remove(token.id)
+        packStarts[token.id] = nil
         if !wasCancelled {
             recordWarmedPlacement(key: warmedPlacementKey, manifestGeneration: manifestGeneration)
         }

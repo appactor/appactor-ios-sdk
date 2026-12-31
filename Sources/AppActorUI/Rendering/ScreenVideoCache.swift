@@ -8,7 +8,7 @@ actor ScreenVideoCache {
 
     static let defaultMaxCacheBytes: Int64 = 75 * 1024 * 1024
     static let defaultMaxSingleFileBytes: Int64 = 15 * 1024 * 1024
-    static let defaultMaxConcurrentDownloads = 2
+    static let defaultMaxConcurrentDownloads = ScreenMediaPreloader.maxVideoConcurrency
 
     enum Priority: Sendable {
         case high
@@ -112,6 +112,20 @@ actor ScreenVideoCache {
         return targetURL
     }
 
+    /// Reserve the file before joining a download so another completion cannot evict it
+    /// between the cache lookup and the player taking ownership.
+    func acquirePlaybackFile(for url: URL) async -> URL? {
+        guard !Task.isCancelled, Self.isAllowedVideoURL(url, allowInsecureLocalhost: allowInsecureLocalhost) else {
+            return nil
+        }
+        pin(url)
+        guard let file = await prefetch(url: url, priority: .high), !Task.isCancelled else {
+            unpin(url)
+            return nil
+        }
+        return file
+    }
+
     /// Pins a video to prevent eviction while playing.
     func pin(_ remoteURL: URL) {
         let key = Self.cacheKey(for: remoteURL)
@@ -169,13 +183,6 @@ actor ScreenVideoCache {
             cancelledWaiters: []
         )
         return await awaitEntry(key: key, entryID: entryID, waiterID: waiterID, url: url)
-    }
-
-    /// Starts a background prefetch for playback.
-    func prefetchInBackground(url: URL) {
-        Task(priority: .utility) {
-            _ = await self.prefetch(url: url, priority: .high)
-        }
     }
 
     /// Removes a cached video entry.

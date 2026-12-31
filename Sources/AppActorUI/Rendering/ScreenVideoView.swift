@@ -162,11 +162,9 @@ struct ScreenVideoView: View {
     @Environment(\.isContentActive) private var isContentActive
     @Environment(\.isAdjacentCarouselPage) private var isAdjacentCarouselPage
     @Environment(\.screenViewportScopes) private var viewportScopes
-    @State private var isReadyForDisplay = false
     @State private var hasFailed = false
     @State private var isViewOnScreen = false
     @State private var isInViewport = true
-    @State private var measuredSize: CGSize = .zero
     @State private var resolvedPlaybackURL: URL?
     @State private var playingFromCache = false
     @State private var didFallbackFromCache = false
@@ -190,7 +188,6 @@ struct ScreenVideoView: View {
     var body: some View {
         let style = ScreenSurfaceStyle.parse(from: node)
         let source = node.string("source")
-        let poster = node.string("poster")
         let loop = node.bool("loop") ?? true
         let contentMode = node.string("contentMode") ?? "cover"
         let label = node.string("accessibilityLabel")
@@ -222,12 +219,8 @@ struct ScreenVideoView: View {
             allowInsecureLocalhost: allowInsecureLocalhost
         )
 
-        let hintSize = CGSize(
-            width: style.width ?? measuredSize.width,
-            height: style.height ?? measuredSize.height
-        )
-
         ZStack {
+            Color.clear
             #if os(iOS) && canImport(UIKit)
             if shouldCreate, let playbackURL = resolvedPlaybackURL {
                 ScreenAVPlayerLayerView(
@@ -235,10 +228,6 @@ struct ScreenVideoView: View {
                     loop: loop,
                     contentMode: contentMode,
                     isPlaying: canPlay,
-                    onReadyForDisplay: { readyURL in
-                        guard readyURL == resolvedPlaybackURL else { return }
-                        isReadyForDisplay = true
-                    },
                     onFailed: { failedURL in
                         guard failedURL == resolvedPlaybackURL else { return }
                         if playingFromCache && !didFallbackFromCache, let remoteURL = source.flatMap(URL.init(string:)) {
@@ -250,7 +239,6 @@ struct ScreenVideoView: View {
                             didFallbackFromCache = true
                             playingFromCache = false
                             resolvedPlaybackURL = remoteURL
-                            isReadyForDisplay = false
                             Task {
                                 if wasPinned {
                                     await cache.unpin(remoteURL)
@@ -259,43 +247,30 @@ struct ScreenVideoView: View {
                             }
                         } else {
                             hasFailed = true
-                            isReadyForDisplay = false
                         }
                     }
                 )
             }
             #endif
-
-            // Poster stays visible until the first drawable frame arrives, on error, and under Reduce Motion.
-            if !isReadyForDisplay || !shouldCreate {
-                ScreenAsyncStaticImage(
-                    urlString: poster,
-                    contentMode: contentMode,
-                    targetPointSize: hintSize
-                ) {
-                    ScreenImagePlaceholderView()
-                }
-            }
         }
         .task(id: "\(source ?? "")|\(shouldCreate)|\(retryNonce)") {
             guard shouldCreate, let source, let url = URL(string: source) else {
-                isReadyForDisplay = false
                 resolvedPlaybackURL = nil
                 playingFromCache = false
                 await releasePinnedURL()
                 return
             }
-            if pinnedRemoteURL != nil && pinnedRemoteURL != url {
+            if pinnedRemoteURL == url, playingFromCache, resolvedPlaybackURL != nil { return }
+            if pinnedRemoteURL != nil {
                 await releasePinnedURL()
+                guard !Task.isCancelled else { return }
             }
             if didFallbackFromCache {
                 playingFromCache = false
                 resolvedPlaybackURL = url
                 return
             }
-            if let cachedURL = await videoCache.cachedFileURL(for: url) {
-                guard !Task.isCancelled else { return }
-                await videoCache.pin(url)
+            if let cachedURL = await videoCache.acquirePlaybackFile(for: url) {
                 if Task.isCancelled {
                     await videoCache.unpin(url)
                     return
@@ -309,21 +284,15 @@ struct ScreenVideoView: View {
                 guard !Task.isCancelled else { return }
                 playingFromCache = false
                 resolvedPlaybackURL = url
-                if !effectiveReduceMotion {
-                    let cache = videoCache
-                    Task { await cache.prefetchInBackground(url: url) }
-                }
             }
         }
         .background {
             GeometryReader { proxy in
                 Color.clear
                     .onAppear {
-                        measuredSize = proxy.size
                         updateViewportVisibility(proxy: proxy)
                     }
-                    .onChange(of: proxy.size) { newSize in
-                        measuredSize = newSize
+                    .onChange(of: proxy.size) { _ in
                         updateViewportVisibility(proxy: proxy)
                     }
                     .onChange(of: proxy.frame(in: .global)) { _ in
@@ -342,7 +311,6 @@ struct ScreenVideoView: View {
         }
         .onDisappear {
             isViewOnScreen = false
-            isReadyForDisplay = false
             resolvedPlaybackURL = nil
             playingFromCache = false
             if let activePin = pinnedRemoteURL {
@@ -352,7 +320,6 @@ struct ScreenVideoView: View {
             }
         }
         .onChange(of: source) { _ in
-            isReadyForDisplay = false
             hasFailed = false
             didFallbackFromCache = false
             playingFromCache = false
@@ -363,9 +330,6 @@ struct ScreenVideoView: View {
                 let cache = videoCache
                 Task { await cache.unpin(activePin) }
             }
-        }
-        .onChange(of: loop) { _ in
-            isReadyForDisplay = false
         }
         .screenSurface(style, sizeBeforePadding: true)
         .modifier(VideoAccessibilityModifier(label: label))
@@ -424,11 +388,10 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
     let loop: Bool
     let contentMode: String
     let isPlaying: Bool
-    let onReadyForDisplay: (URL) -> Void
     let onFailed: (URL) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onReadyForDisplay: onReadyForDisplay, onFailed: onFailed)
+        Coordinator(onFailed: onFailed)
     }
 
     func makeUIView(context: Context) -> PlayerContainerUIView {
@@ -464,7 +427,6 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
     }
 
     final class Coordinator {
-        private let onReadyForDisplay: (URL) -> Void
         private let onFailed: (URL) -> Void
 
         private var queuePlayer: AVQueuePlayer?
@@ -478,8 +440,7 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
         private var failObserver: NSObjectProtocol?
         private var endObserver: NSObjectProtocol?
 
-        init(onReadyForDisplay: @escaping (URL) -> Void, onFailed: @escaping (URL) -> Void) {
-            self.onReadyForDisplay = onReadyForDisplay
+        init(onFailed: @escaping (URL) -> Void) {
             self.onFailed = onFailed
         }
 
@@ -507,7 +468,7 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
             loadedURL = url
             loadedLoop = loop
             didCompletePlayback = false
-            observe(url: url, layer: layer, player: player, item: item, looper: createdLooper)
+            observe(url: url, player: player, item: item, looper: createdLooper)
 
             if isPlaying {
                 player.play()
@@ -553,15 +514,7 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
             didCompletePlayback = false
         }
 
-        private func observe(url: URL, layer: AVPlayerLayer, player: AVQueuePlayer, item: AVPlayerItem, looper: AVPlayerLooper?) {
-            layer.publisher(for: \.isReadyForDisplay, options: [.initial, .new])
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] ready in
-                    guard let self, self.loadedURL == url, ready else { return }
-                    self.onReadyForDisplay(url)
-                }
-                .store(in: &cancellables)
-
+        private func observe(url: URL, player: AVQueuePlayer, item: AVPlayerItem, looper: AVPlayerLooper?) {
             item.publisher(for: \.status, options: [.initial, .new])
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] status in

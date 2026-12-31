@@ -31,6 +31,8 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     @Published private(set) var isVisible: Bool = false
     @Published private(set) var isBackgrounded: Bool = false
     @Published private(set) var isCovered: Bool = false
+    // Identity of the currently attached SwiftUI host, independent of screen navigation.
+    var visibilityObserverID: UUID?
     @Published private(set) var hasCommittedImpression: Bool = false
     @Published private(set) var isDismissed: Bool = false
     @Published var lastActionDescription: String?
