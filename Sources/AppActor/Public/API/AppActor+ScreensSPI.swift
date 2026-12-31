@@ -397,7 +397,8 @@ extension AppActor {
             revisionId: screenContext.revisionId,
             buildId: screenContext.buildId,
             environment: screenContext.environment,
-            packageKey: packageLookupKey
+            packageKey: packageLookupKey,
+            stepId: screenContext.stepId
         )
     }
 }

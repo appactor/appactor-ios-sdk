@@ -733,10 +733,158 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         ))
     }
 
+    // MARK: - Production funnel
+
+    private func makeOfflineQueue() -> ScreenTelemetryQueue {
+        ScreenTelemetryQueue(
+            baseURL: URL(string: "https://api.appactor.test")!, apiKey: "pk_b5_test",
+            environment: .production, storageBaseDirectory: tempDir,
+            transport: { _ in throw URLError(.notConnectedToInternet) },
+            autoFlushEnabled: false
+        )
+    }
+
+    @MainActor
+    private func makeFunnelSession(
+        queue: ScreenTelemetryQueue, clock: (@Sendable () -> TimeInterval)? = nil
+    ) async throws -> ScreenPresentationSession {
+        let env = try makePreparedHarness(environment: .production, telemetryQueue: queue, clock: clock)
+        let prepared = try await env.coordinator.presentPlacement(placementKey: "paywall", preferredLocales: ["en"]).get()
+        return try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: [
+                ResolvedScreen(id: "A"), ResolvedScreen(id: "B"), ResolvedScreen(id: "C"),
+                ResolvedScreen(id: "sheet", presentation: .bottomSheet)
+            ]),
+            preparedPresentation: prepared,
+            dismissOnPurchase: false
+        )
+    }
+
+    @MainActor
+    func testFunnelBackRevisitsAndCloseAcrossUTCMidnight() async throws {
+        let queue = makeOfflineQueue()
+        let clock = OSAllocatedUnfairLock<TimeInterval>(initialState: 1_760_000_000)
+        let session = try await makeFunnelSession(queue: queue, clock: { clock.withLock { $0 } })
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        _ = await session.commitFirstVisibleFrame()
+        clock.withLock { $0 += 86_400 }
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("B")])
+        await session.handleNavigationAction(["type": .string("back")])
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("C")])
+        await session.handleNavigationAction(["type": .string("close")])
+        await session.dismiss()
+
+        let events = await queue.queuedEvents()
+        XCTAssertEqual(events.map(\.eventType), [
+            "screen_shown", "step_viewed", "step_completed", "step_viewed",
+            "step_viewed", "step_completed", "step_viewed", "flow_dismissed"
+        ])
+        XCTAssertEqual(events.map(\.stepId), [nil, "A", "A", "B", "A", "A", "C", "C"])
+        guard events.count == 8 else { return }
+        XCTAssertEqual(events[1].visitId, events[2].visitId)
+        XCTAssertEqual(events[4].visitId, events[5].visitId)
+        XCTAssertEqual(Set(events.compactMap(\.visitId)).count, 4)
+        XCTAssertEqual(Set(events.map(\.eventId)).count, events.count)
+        XCTAssertEqual(events.last?.dismissReason, "user_dismissed")
+        XCTAssertNotEqual(events.first?.occurredAt.prefix(10), events.last?.occurredAt.prefix(10))
+        for event in events {
+            XCTAssertEqual(event.presentationId, session.id)
+            XCTAssertEqual(event.screenId, "paywall")
+            XCTAssertEqual(event.presentationDay, String(events[0].occurredAt.prefix(10)))
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any])
+            var keys: Set<String> = [
+                "eventId", "eventType", "environment", "occurredAt", "presentationId", "presentationDay",
+                "screenId", "revisionId", "buildId", "placementId", "campaignId", "variantId", "splitVersion", "appUserId"
+            ]
+            if event.eventType.hasPrefix("step_") {
+                keys.formUnion(["stepId", "visitId"])
+                XCTAssertNotNil(event.visitId.flatMap(UUID.init(uuidString:)))
+            } else if event.eventType == "flow_dismissed" {
+                keys.formUnion(["stepId", "dismissReason"])
+            }
+            XCTAssertEqual(Set(json.keys), keys)
+        }
+        let reloaded = await makeOfflineQueue().queuedEvents()
+        XCTAssertEqual(reloaded, events)
+    }
+
+    @MainActor
+    func testSheetDismissResumesUnderlyingVisitAndHostDismisses() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        await session.handleNavigationAction(["type": .string("openSheet"), "screen": .string("sheet")])
+        await session.handleInteractiveSheetDismiss()
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("C")])
+        await session.dismiss()
+        let events = await queue.queuedEvents()
+        XCTAssertEqual(events.filter { $0.eventType == "step_viewed" }.compactMap(\.stepId), ["A", "sheet", "C"])
+        let completions = events.filter { $0.eventType == "step_completed" }
+        XCTAssertEqual(completions.compactMap(\.stepId), ["A", "A"])
+        XCTAssertEqual(Set(completions.compactMap(\.visitId)).count, 1)
+        XCTAssertEqual(events.last?.dismissReason, "host_dismissed")
+    }
+
+    @MainActor
+    func testSheetBackResumesOriginalVisitWithoutAnotherView() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        await session.handleNavigationAction(["type": .string("openSheet"), "screen": .string("sheet")])
+        await session.handleNavigationAction(["type": .string("back")])
+        XCTAssertEqual(session.activeScreen?.id, "A")
+
+        // Leaving A again exposes the resumed visit ID in step_completed.
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("C")])
+        let events = await queue.queuedEvents()
+        let views = events.filter { $0.eventType == "step_viewed" }
+        XCTAssertEqual(views.compactMap(\.stepId), ["A", "sheet", "C"])
+        let originalVisitId = try XCTUnwrap(views.first?.visitId)
+        let completions = events.filter { $0.eventType == "step_completed" }
+        XCTAssertEqual(completions.compactMap(\.stepId), ["A", "A"])
+        XCTAssertEqual(completions.last?.visitId, originalVisitId)
+    }
+
+    @MainActor
+    func testUnexposedCancellationAndPreviewProduceNoFunnelEvents() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        await session.cancelIfUnexposed()
+        let preview = try ScreenPresentationSession(flow: session.flow, preparedPresentation: nil)
+        preview.setVisible(true)
+        _ = await preview.commitFirstVisibleFrame()
+        await preview.handleNavigationAction(["type": .string("navigate"), "screen": .string("B")])
+        await preview.dismiss()
+        let count = await queue.queuedEventCount()
+        XCTAssertEqual(count, 0)
+    }
+
+    @MainActor
+    func testWrapperDismissAfterEntitledRestore() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.checkoutClient = ScreenCheckoutClient(
+            resolvePackage: { _, _ in nil },
+            fetchFreshTerms: { _ in throw CancellationError() },
+            executePurchase: { _, _ in throw CancellationError() },
+            restorePurchases: { Self.emptyCustomerInfo(activeEntitlements: ["pro"]) }
+        )
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        await session.performRestore()
+        XCTAssertFalse(session.isDismissed)
+        await ScreenPluginPresentationHandle(session: session).dismiss()
+        let events = await queue.queuedEvents()
+        XCTAssertEqual(events.last?.dismissReason, "restored")
+    }
+
     // MARK: - 5. Immutable ScreenContext, Preview Stripping & Restore
 
     @MainActor
-    func testTenFieldScreenContextPreservedPreviewStrippedAndRestoreCallsSPI() async throws {
+    func testScreenContextPreservedPreviewStrippedAndRestoreCallsSPI() async throws {
         let pkg = Self.makePackage(
             id: "pkg-1",
             lookupKey: "annual",
@@ -745,8 +893,8 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             currencyCode: "USD"
         )
 
-        // Production context preserves all 10 fields.
-        let prodEnv = try makePreparedHarness(environment: .production)
+        let queue = makeOfflineQueue()
+        let prodEnv = try makePreparedHarness(environment: .production, telemetryQueue: queue)
         guard case .success(let prodPrepared) = await prodEnv.coordinator.presentPlacement(placementKey: "paywall", preferredLocales: ["en"]) else {
             return XCTFail("Expected production prepared presentation")
         }
@@ -765,17 +913,20 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             }
         )
         let prodSession = try ScreenPresentationSession(
-            flow: Self.makeFlow(),
+            flow: Self.makeFlow(screens: [ResolvedScreen(id: "home"), ResolvedScreen(id: "checkout")]),
             preparedPresentation: prodPrepared,
             checkoutClient: prodClient,
             dismissOnPurchase: false
         )
-        prodSession.recordDisplayedPackageTerms(
-            offeringKey: nil,
-            packageKey: "annual",
-            terms: AppActorScreenPackageTerms.from(package: pkg)
-        )
+        prodSession.setVisible(true)
+        _ = await prodSession.commitFirstVisibleFrame()
+        await prodSession.handleNavigationAction(["type": .string("navigate"), "screen": .string("checkout")])
         await prodSession.performPurchase(actionDict: ["type": .string("purchase"), "package": .string("annual")])
+        XCTAssertEqual(prodSession.pendingConfirmedCheckout?.screenContext?.stepId, "checkout")
+        await prodSession.confirmPendingPriceChange()
+        XCTAssertFalse(prodSession.isDismissed)
+        await prodSession.handleNavigationAction(["type": .string("back")])
+        XCTAssertEqual(capturedProdContext?.stepId, "checkout")
 
         XCTAssertEqual(capturedProdContext?.placementId, "paywall")
         XCTAssertEqual(capturedProdContext?.campaignId, "cmp-1")
@@ -811,7 +962,10 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertEqual(prodSession.lastRestoreOutcome?.status, .success)
         XCTAssertEqual(prodSession.lastRestoreOutcome?.activeEntitlementKeys, ["ads", "pro"])
         XCTAssertEqual(prodSession.lastRestoreOutcome?.activeEntitlementCount, 2)
-        await prodSession.dismiss()
+        await ScreenPluginPresentationHandle(session: prodSession).dismiss()
+        let events = await queue.queuedEvents()
+        XCTAssertEqual(events.last?.dismissReason, "purchased")
+        XCTAssertEqual(events.last?.stepId, "home")
     }
 
     // MARK: - 6. Checkout & Displayed Terms Regression Tests
@@ -1690,7 +1844,11 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         let exposureCounter: ExposureCounter
     }
 
-    private func makePreparedHarness(environment: AppActorScreens.ScreenEnvironment) throws -> Harness {
+    private func makePreparedHarness(
+        environment: AppActorScreens.ScreenEnvironment,
+        telemetryQueue: ScreenTelemetryQueue? = nil,
+        clock: (@Sendable () -> TimeInterval)? = nil
+    ) throws -> Harness {
         let privateKey = Curve25519.Signing.PrivateKey()
         let keyId = ResponseSignatureVerifier.keyId(for: privateKey.publicKey)
         let keyring: [String: Curve25519.Signing.PublicKey] = [keyId: privateKey.publicKey]
@@ -1843,8 +2001,9 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             configurationProvider: { snapshot },
             storageBaseDirectory: tempDir,
             environment: environment,
-            nowProvider: { now },
+            nowProvider: clock ?? { now },
             monotonicNowProvider: { 100 },
+            telemetryQueue: telemetryQueue,
             onScreenShown: { exposure in
                 Task { await counter.record(exposure) }
             }

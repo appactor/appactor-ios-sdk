@@ -326,6 +326,7 @@ extension ScreenPresentationSession {
 
         let previousSelected = selectedPackage
         let generationAtEntry = screenGeneration
+        let currentScreenId = activeScreen?.id
         if (!hasAvailablePackageData || offeringsProvider?()?.needsIntroOfferEligibilityRefresh == true) && offeringsLoader != nil {
             _ = await loadOfferingsIfNeeded()
             guard !isDismissed, screenGeneration == generationAtEntry else {
@@ -368,7 +369,7 @@ extension ScreenPresentationSession {
             return
         }
 
-        let screenContext = preparedPresentation?.screenContext(packageKey: packageKey)
+        let screenContext = preparedPresentation?.screenContext(packageKey: packageKey, stepId: currentScreenId)
         let capturedGeneration = screenGeneration
         let capturedSelectedPackage = selectedPackage
 
@@ -712,6 +713,9 @@ extension ScreenPresentationSession {
     }
 
     private func recordPurchaseOutcome(_ outcome: ScreenPurchaseOutcome) {
+        if !isDismissed, Self.shouldAutoDismiss(for: outcome) {
+            storeDismissReason = .purchased
+        }
         lastPurchaseOutcome = outcome
         let suffix = outcome.packageKey.map { " (\($0))" } ?? ""
         recordLastAction("purchase \(outcome.status.rawValue)\(suffix)")
@@ -722,6 +726,9 @@ extension ScreenPresentationSession {
     }
 
     private func recordRestoreOutcome(_ outcome: ScreenRestoreOutcome) {
+        if !isDismissed, Self.shouldAutoDismiss(for: outcome), storeDismissReason == nil {
+            storeDismissReason = .restored
+        }
         lastRestoreOutcome = outcome
         switch outcome.status {
         case .success:

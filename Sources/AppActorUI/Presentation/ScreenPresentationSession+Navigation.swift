@@ -50,6 +50,10 @@ extension ScreenPresentationSession {
         _ actionDict: [String: JSONValue],
         gatesAlreadyValidated: Bool
     ) async -> NavigationStepResult {
+        // AutoNavigate can fire while the first frame is still committing.
+        if let impressionCommitTask {
+            _ = await impressionCommitTask.value
+        }
         guard !isDismissed else {
             return NavigationStepResult(ok: false, state: navigationState, reason: .unsupportedAction)
         }
@@ -145,7 +149,7 @@ extension ScreenPresentationSession {
             focusedFieldRequest = nil
             activeKeyboardDoneFieldId = nil
             navigationState = result.state
-            await dismiss()
+            await dismiss(reason: .userDismissed)
             return result
         }
 
@@ -165,6 +169,16 @@ extension ScreenPresentationSession {
                 _ = reconcileSelectedPackage(for: nextScreen)
                 syncActiveChoiceGroupStateVars(for: nextScreen)
                 startAutoNavigateIfNeeded(for: nextScreen)
+                if let preparedPresentation {
+                    let kind: ScreenStepTransition
+                    switch actionType {
+                    case "openSheet": kind = .openSheet
+                    case "dismissSheet": kind = .dismissSheet
+                    case "back": kind = isDismissingSheet ? .dismissSheet : .back
+                    default: kind = .forward
+                    }
+                    await preparedPresentation.recordStepTransition(to: nextScreen.id, kind: kind)
+                }
             }
         }
         return result
