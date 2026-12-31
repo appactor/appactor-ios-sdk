@@ -7,6 +7,10 @@ private struct ScreenContentActiveKey: EnvironmentKey {
     static let defaultValue: Bool = true
 }
 
+private struct ScreenAdjacentPageKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 private struct ScreenEnclosingCarouselIDKey: EnvironmentKey {
     static let defaultValue: String? = nil
 }
@@ -17,6 +21,12 @@ extension EnvironmentValues {
     var isContentActive: Bool {
         get { self[ScreenContentActiveKey.self] }
         set { self[ScreenContentActiveKey.self] = newValue }
+    }
+
+    /// Neighboring pages may prepare a paused player without activating playback or interaction.
+    var isAdjacentCarouselPage: Bool {
+        get { self[ScreenAdjacentPageKey.self] }
+        set { self[ScreenAdjacentPageKey.self] = newValue }
     }
 
     /// Stable ID of the nearest enclosing `Carousel`, used when `nextPage`/`previousPage` omits `carousel`.
@@ -40,6 +50,11 @@ enum ScreenCarouselMath {
             return ((page % count) + count) % count
         }
         return max(0, min(count - 1, page))
+    }
+
+    static func isNeighbor(_ index: Int, of activeIndex: Int, count: Int, loop: Bool) -> Bool {
+        let distance = abs(index - activeIndex)
+        return distance == 1 || (loop && count > 1 && distance == count - 1)
     }
 
     static func steppedPage(from current: Int, delta: Int, count: Int, loop: Bool) -> Int {
@@ -152,6 +167,7 @@ struct ScreenCarouselView: View {
         let style = ScreenSurfaceStyle.parse(from: node)
         let fillsHeight = style.fillsHeight
         let pages = node.children ?? []
+        let labels = ScreenLocalizedStrings.voiceOver(language: session.flow.language)
         let count = pages.count
         let stateKey = session.containerStateKey(screenId: screenId, node: node, path: path)
         let activeIndex = session.activeCarouselPage(
@@ -237,6 +253,13 @@ struct ScreenCarouselView: View {
                     .disabled(!isPageActive || !parentIsContentActive)
                     .accessibilityHidden(!isPageActive || !parentIsContentActive)
                     .environment(\.isContentActive, isPageActive && parentIsContentActive)
+                    .transformEnvironment(\.isAdjacentCarouselPage) { adjacent in
+                        if !isPageActive {
+                            adjacent = parentIsContentActive && ScreenCarouselMath.isNeighbor(
+                                index, of: activeIndex, count: count, loop: config.loop
+                            )
+                        }
+                    }
                     .environment(\.enclosingCarouselId, enclosingId)
                     .modifier(OptionalTestTagModifier(tag: page.string("testTag")))
                 }
@@ -296,8 +319,8 @@ struct ScreenCarouselView: View {
                 .frame(height: indicatorHeight)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(config.accessibilityLabel ?? "Pages")
-                .accessibilityValue("\(activeIndex + 1) of \(count)")
+                .accessibilityLabel(config.accessibilityLabel ?? labels.pages)
+                .accessibilityValue(labels.page(index: activeIndex + 1, count: count))
                 .accessibilityAdjustableAction { direction in
                     let delta = direction == .increment ? 1 : -1
                     let target = ScreenCarouselMath.steppedPage(
@@ -368,8 +391,8 @@ struct ScreenCarouselView: View {
         let accessibleLabel = (config.accessibilityLabel?.isEmpty == false) ? config.accessibilityLabel : nil
         if !config.showIndicators && count > 1 {
             carouselContent
-                .accessibilityLabel(accessibleLabel ?? "Pages")
-                .accessibilityValue("\(activeIndex + 1) of \(count)")
+                .accessibilityLabel(accessibleLabel ?? labels.pages)
+                .accessibilityValue(labels.page(index: activeIndex + 1, count: count))
                 .accessibilityAdjustableAction { direction in
                     let delta = direction == .increment ? 1 : -1
                     let target = ScreenCarouselMath.steppedPage(

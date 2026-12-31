@@ -391,7 +391,7 @@ struct ScreenChoiceOptionView: View {
             .accessibilityAddTraits(accessibilityTraits(isSelected: isSelected))
             .accessibilityRemoveTraits(isSelected ? [] : .isSelected)
             .modifier(OptionalChoiceA11yLabelModifier(label: a11yLabel))
-            .modifier(OptionalChoiceA11yValueModifier(role: role, isSelected: isSelected))
+            .modifier(OptionalChoiceA11yValueModifier(role: role, isSelected: isSelected, language: session.flow.language))
 
             if let testTag = node.string("testTag"), !testTag.isEmpty {
                 button.accessibilityIdentifier(testTag)
@@ -421,10 +421,12 @@ private struct OptionalChoiceA11yLabelModifier: ViewModifier {
 private struct OptionalChoiceA11yValueModifier: ViewModifier {
     let role: String?
     let isSelected: Bool
+    let language: String
 
     func body(content: Content) -> some View {
         if role == "switch" {
-            content.accessibilityValue(isSelected ? "On" : "Off")
+            let labels = ScreenLocalizedStrings.voiceOver(language: language)
+            content.accessibilityValue(isSelected ? labels.on : labels.off)
         } else {
             content
         }

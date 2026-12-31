@@ -208,7 +208,7 @@ struct ScreenButtonView: View {
         .accessibilityRemoveTraits(isSelected ? [] : .isSelected)
         .modifier(OptionalButtonA11yLabelModifier(label: effectiveNode.string("accessibilityLabel")))
         .modifier(OptionalButtonA11yHintModifier(hint: gateResult.hintSummary))
-        .modifier(OptionalButtonBusyValueModifier(isBusy: busy))
+        .modifier(OptionalButtonBusyValueModifier(isBusy: busy, language: session.flow.language))
         .allowsHitTesting(isVisuallyOpaque)
         .accessibilityHidden(!isVisuallyOpaque)
 
@@ -438,10 +438,11 @@ private struct OptionalButtonA11yHintModifier: ViewModifier {
 
 private struct OptionalButtonBusyValueModifier: ViewModifier {
     let isBusy: Bool
+    let language: String
 
     func body(content: Content) -> some View {
         if isBusy {
-            content.accessibilityValue("Loading")
+            content.accessibilityValue(ScreenLocalizedStrings.voiceOver(language: language).loading)
         } else {
             content
         }

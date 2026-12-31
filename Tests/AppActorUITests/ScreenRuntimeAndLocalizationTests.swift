@@ -113,7 +113,40 @@ final class ScreenRuntimeAndLocalizationTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testAsyncFlowDecodeFromPresentation() async throws {
+        let data = Data("""
+        {"schemaVersion":"1","compilerDigest":"test","minSdkVersion":"0.1.0","language":"tr",
+         "id":"flow","entry":"first","screens":[{"id":"first","body":{"child":{"type":"Text"}}}]}
+        """.utf8)
+        let flow = try await AppActorUI.decodeFlow(data)
+        XCTAssertEqual(flow.screen(withId: flow.entry)?.body?.child?.type, "Text")
+    }
+
     // MARK: - Localization
+
+    func testVoiceOverUsesScreenLanguageAndLocalizedWordOrder() {
+        let labels = ScreenLocalizedStrings.voiceOver(language: "tr-TR")
+        XCTAssertEqual(labels.loading, "Yükleniyor")
+        XCTAssertEqual(labels.required, "Zorunlu")
+        XCTAssertEqual(labels.invalid("E-posta"), "Geçersiz: E-posta")
+        XCTAssertEqual(labels.tab(index: 2, count: 4), "4 sekmeden 2. sekme")
+        XCTAssertEqual(labels.page(index: 1, count: 3), "3 sayfadan 1. sayfa")
+        XCTAssertEqual(labels.expandHint, "Genişletmek için çift dokunun")
+        XCTAssertEqual(labels.off, "Kapalı")
+        XCTAssertEqual(ScreenLocalizedStrings.voiceOver(language: "zh-Hans-TW").pages, "页面")
+        XCTAssertEqual(ScreenLocalizedStrings.voiceOver(language: "zh-Hant-CN").pages, "頁面")
+        XCTAssertEqual(ScreenLocalizedStrings.voiceOver(language: "xx").tab(index: 1, count: 2), "Tab 1 of 2")
+    }
+
+    func testAdditionalLanguagesCoverValidationCheckoutAndVoiceOver() {
+        for code in ["he", "ur", "uk", "id", "vi", "th", "cs", "ro", "el", "da", "fi", "no", "hu", "ms"] {
+            XCTAssertEqual(ScreenLocalizedStrings.normalizedLanguage(code), code)
+            XCTAssertNotEqual(ScreenLocalizedStrings.invalidEmail(language: code), ScreenLocalizedStrings.invalidEmail(language: "en"))
+            XCTAssertNotEqual(ScreenLocalizedStrings.confirmPurchase(language: code), "Confirm Purchase")
+            XCTAssertNotEqual(ScreenLocalizedStrings.voiceOver(language: code).pages, "Pages")
+        }
+    }
 
     func testLocalizedStringsAndValidatorMessages() {
         XCTAssertEqual(ScreenLocalizedStrings.normalizedLanguage("tr-TR"), "tr")

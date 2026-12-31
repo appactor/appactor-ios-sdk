@@ -85,6 +85,10 @@ public final class AppActorUI {
     /// Shared singleton instance.
     public static let shared = AppActorUI()
 
+    nonisolated static func decodeFlow(_ data: Data) async throws -> ResolvedFlow {
+        try JSONDecoder().decode(ResolvedFlow.self, from: data)
+    }
+
     private struct ActiveRuntimeKey: Equatable {
         let baseURL: URL
         let apiKey: String
@@ -507,7 +511,7 @@ public final class AppActorUI {
             return .failure(error)
         case .success(let prepared):
             do {
-                let flow = try JSONDecoder().decode(ResolvedFlow.self, from: prepared.pack.jsonData)
+                let flow = try await Self.decodeFlow(prepared.pack.jsonData)
                 let fallback = actionHandler
                 let configProvider = self.configurationProvider
                 let countryProvider = self.configuration.countryProvider
@@ -634,7 +638,7 @@ public final class AppActorUI {
             return .failure(error)
         case .success(let packResult):
             do {
-                let flow = try JSONDecoder().decode(ResolvedFlow.self, from: packResult.jsonData)
+                let flow = try await Self.decodeFlow(packResult.jsonData)
                 let fallback = actionHandler
                 let configProvider = self.configurationProvider
                 let countryProvider = self.configuration.countryProvider

@@ -995,7 +995,7 @@ extension ScreenPresentationSession {
         }
 
         guard let summary else { return nil }
-        let dearest = ScreenPackageSummary.dearestPerMonth(in: siblings)
+        let dearest = ScreenPackageSummary.dearestPerMonth(in: siblings)[summary.currencyCode]
         let vars = summary.resolvedVariables(
             storeWords: flow.storeWords,
             language: flow.language,

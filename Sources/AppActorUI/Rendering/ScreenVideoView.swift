@@ -20,10 +20,12 @@ enum ScreenVideoPolicy {
         source: String?,
         reduceMotion: Bool,
         isMounted: Bool,
+        isContentActive: Bool = true,
+        isActiveScreen: Bool = true,
         hasFailed: Bool,
         allowInsecureLocalhost: Bool = false
     ) -> Bool {
-        guard !reduceMotion, !hasFailed, isMounted else {
+        guard !reduceMotion, !hasFailed, isMounted, isContentActive, isActiveScreen else {
             return false
         }
         guard let source, let url = URL(string: source),
@@ -53,12 +55,13 @@ enum ScreenVideoPolicy {
             source: source,
             reduceMotion: reduceMotion,
             isMounted: isVisible,
+            isActiveScreen: isActiveScreen,
             hasFailed: hasFailed,
             allowInsecureLocalhost: allowInsecureLocalhost
         ) else {
             return false
         }
-        return isActiveScreen && !isBackgrounded && !isCovered && isInViewport
+        return !isBackgrounded && !isCovered && isInViewport
     }
 
     /// Preserves the final frame for non-looping clips that already played to completion.
@@ -102,6 +105,49 @@ enum ScreenVideoPolicy {
     }
 }
 
+/// A shared session can outlive an individual player. Only undo our own successful change.
+final class ScreenVideoAudioSession: @unchecked Sendable {
+    #if os(iOS) && canImport(UIKit)
+    static let shared = ScreenVideoAudioSession(
+        category: { AVAudioSession.sharedInstance().category.rawValue },
+        setCategory: { try AVAudioSession.sharedInstance().setCategory(.init(rawValue: $0)) }
+    )
+    #endif
+
+    private let lock = NSLock()
+    private var playerCount = 0
+    private var changedCategory = false
+    private let category: () -> String
+    private let setCategory: (String) throws -> Void
+
+    init(category: @escaping () -> String, setCategory: @escaping (String) throws -> Void) {
+        self.category = category
+        self.setCategory = setCategory
+    }
+
+    func acquire() {
+        lock.withLock {
+            playerCount += 1
+            guard playerCount == 1,
+                  let config = ScreenVideoPolicy.mutedVideoAudioSessionConfiguration(currentCategoryRawValue: category())
+            else { return }
+            changedCategory = (try? setCategory(config.categoryRawValue)) != nil
+        }
+    }
+
+    func release() {
+        lock.withLock {
+            guard playerCount > 0 else { return }
+            playerCount -= 1
+            guard playerCount == 0, changedCategory else { return }
+            changedCategory = false
+            if category() == ScreenVideoPolicy.ambientCategoryRawValue {
+                try? setCategory(ScreenVideoPolicy.soloAmbientCategoryRawValue)
+            }
+        }
+    }
+}
+
 // MARK: - ScreenVideoView
 
 struct ScreenVideoView: View {
@@ -114,6 +160,7 @@ struct ScreenVideoView: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.screenReduceMotionOverride) private var reduceMotionOverride
     @Environment(\.isContentActive) private var isContentActive
+    @Environment(\.isAdjacentCarouselPage) private var isAdjacentCarouselPage
     @Environment(\.screenViewportScopes) private var viewportScopes
     @State private var isReadyForDisplay = false
     @State private var hasFailed = false
@@ -157,6 +204,8 @@ struct ScreenVideoView: View {
             source: source,
             reduceMotion: effectiveReduceMotion,
             isMounted: isViewOnScreen,
+            isContentActive: isContentActive || isAdjacentCarouselPage,
+            isActiveScreen: isActiveScreen,
             hasFailed: hasFailed,
             allowInsecureLocalhost: allowInsecureLocalhost
         )
@@ -228,11 +277,12 @@ struct ScreenVideoView: View {
                 }
             }
         }
-        .task(id: "\(source ?? "")|\(effectiveReduceMotion)|\(retryNonce)") {
+        .task(id: "\(source ?? "")|\(shouldCreate)|\(retryNonce)") {
             guard shouldCreate, let source, let url = URL(string: source) else {
-                await releasePinnedURL()
+                isReadyForDisplay = false
                 resolvedPlaybackURL = nil
                 playingFromCache = false
+                await releasePinnedURL()
                 return
             }
             if pinnedRemoteURL != nil && pinnedRemoteURL != url {
@@ -256,6 +306,7 @@ struct ScreenVideoView: View {
             } else {
                 guard !Task.isCancelled else { return }
                 await releasePinnedURL()
+                guard !Task.isCancelled else { return }
                 playingFromCache = false
                 resolvedPlaybackURL = url
                 if !effectiveReduceMotion {
@@ -315,18 +366,6 @@ struct ScreenVideoView: View {
         }
         .onChange(of: loop) { _ in
             isReadyForDisplay = false
-        }
-        .onChange(of: effectiveReduceMotion) { reduced in
-            if reduced {
-                isReadyForDisplay = false
-                resolvedPlaybackURL = nil
-                playingFromCache = false
-                if let activePin = pinnedRemoteURL {
-                    pinnedRemoteURL = nil
-                    let cache = videoCache
-                    Task { await cache.unpin(activePin) }
-                }
-            }
         }
         .screenSurface(style, sizeBeforePadding: true)
         .modifier(VideoAccessibilityModifier(label: label))
@@ -445,10 +484,11 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
         }
 
         func attach(url: URL, loop: Bool, isPlaying: Bool, to layer: AVPlayerLayer) {
-            configureAudioSession()
+            ScreenVideoAudioSession.shared.acquire()
             let item = AVPlayerItem(url: url)
             let player = AVQueuePlayer()
             player.isMuted = true
+            player.allowsExternalPlayback = false
             player.preventsDisplaySleepDuringVideoPlayback = false
             player.actionAtItemEnd = loop ? .none : .pause
 
@@ -490,6 +530,7 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
         }
 
         func teardown(layer: AVPlayerLayer?) {
+            guard queuePlayer != nil else { return }
             cancellables.removeAll()
             currentItemCancellable = nil
             if let failObserver {
@@ -507,6 +548,7 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
             queuePlayer?.removeAllItems()
             queuePlayer = nil
             layer?.player = nil
+            ScreenVideoAudioSession.shared.release()
             loadedURL = nil
             didCompletePlayback = false
         }
@@ -576,16 +618,6 @@ private struct ScreenAVPlayerLayerView: UIViewRepresentable {
                     self.didCompletePlayback = true
                 }
             }
-        }
-
-        private func configureAudioSession() {
-            let audioSession = AVAudioSession.sharedInstance()
-            // Only upgrade from the default .soloAmbient category so host apps' .playback / .playAndRecord sessions are preserved.
-            // `.ambient` natively mixes with background audio and honors the silent switch; passing `.mixWithOthers` fails with OSStatus -50.
-            guard ScreenVideoPolicy.mutedVideoAudioSessionConfiguration(
-                currentCategoryRawValue: audioSession.category.rawValue
-            ) != nil else { return }
-            try? audioSession.setCategory(.ambient)
         }
 
         deinit {

@@ -62,13 +62,7 @@ extension JSONValue {
 
     /// Decodes a JSON object representing a `ScreenNode` (e.g., `<Match>` branch `child`).
     public func decodeScreenNode() -> ScreenNode? {
-        guard case .object(let dict) = self,
-              let type = dict["type"]?.stringValue,
-              !type.isEmpty,
-              let data = try? JSONEncoder().encode(self) else {
-            return nil
-        }
-        return try? JSONDecoder().decode(ScreenNode.self, from: data)
+        try? ScreenNode(json: self)
     }
 }
 

@@ -943,7 +943,7 @@ final class CustomerAttributesTests: XCTestCase {
     }
 
     func testFirstLaunchMigrationDoesNotTouchHostLookalikeKeysAndVersionIs0114() {
-        XCTAssertEqual(AppActor.sdkVersion, "0.1.16")
+        XCTAssertEqual(AppActor.sdkVersion, "0.1.17")
         let spyStorage = CountingPaymentStorage()
         let hostKeys: [String: String] = [
             "host_backup_appactor_device_ids_fp_v1_user1": "keep_1",

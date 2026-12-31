@@ -31,6 +31,28 @@ final class RuntimeParityTests: XCTestCase {
         return try JSONDecoder().decode(ParityFixture.self, from: data)
     }
 
+    func testEmbeddedNodeKeepsTypedFieldsAndOriginalJSONValues() throws {
+        let value = JSONValue.object([
+            "type": .string("Sequence"), "id": .string("stage"), "loop": .bool(true),
+            "children": .array([.object([
+                "type": .string("Container"), "part": .string("hero"), "shimmer": .bool(true),
+                "motion": .object(["ambient": .object(["preset": .string("pulse"), "periodMs": .int(900)])]),
+                "child": .object(["type": .string("Text"), "future": .double(2.0)])
+            ])])
+        ])
+        let node = try XCTUnwrap(value.decodeScreenNode())
+        XCTAssertEqual(node.id, "stage")
+        XCTAssertTrue(node.sequence?.loop == true)
+        XCTAssertEqual(node.sequence?.children, node.children)
+        let hero = try XCTUnwrap(node.children?.first)
+        XCTAssertEqual(hero.part, "hero")
+        XCTAssertEqual(hero.motion?.ambient, ResolvedAmbientMotion(preset: .pulse, periodMs: 900))
+        XCTAssertTrue(hero.shimmer?.enabled == true)
+        XCTAssertEqual(hero.childNode?.properties, ["future": .double(2.0)])
+        XCTAssertNil(JSONValue.object(["type": .string("Page"), "child": .object([:])]).decodeScreenNode())
+        XCTAssertNil(JSONValue.object(["type": .string(""), "id": .int(1)]).decodeScreenNode())
+    }
+
     // MARK: - Parity: All 43 Flows
 
     func testAll43FlowsDecodeAndRoundTrip() throws {
