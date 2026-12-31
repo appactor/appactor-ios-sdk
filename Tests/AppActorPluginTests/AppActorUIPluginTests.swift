@@ -261,28 +261,7 @@ final class AppActorUIPluginTests: XCTestCase {
         XCTAssertEqual(nextResult, .failed(message: "boom"))
     }
 
-    func testPermissionCompatNoOpsAndURLOpenerSingleCompletionAndDisableCancellation() async throws {
-        let permEnableRaw = await AppActorUIPlugin.shared.execute(
-            method: "set_permission_handler_enabled",
-            withJson: #"{"enabled":true}"#
-        )
-        XCTAssertEqual(try decodeObject(permEnableRaw)["success"] as? Bool, true)
-        let permCompleteRaw = await AppActorUIPlugin.shared.execute(
-            method: "complete_permission_request",
-            withJson: #"{"call_id":"call_compat","status":"granted"}"#
-        )
-        XCTAssertEqual((try decodeObject(permCompleteRaw)["success"] as? [String: Any])?["accepted"] as? Bool, false)
-        let permInvalidRaw = await AppActorUIPlugin.shared.execute(
-            method: "complete_permission_request",
-            withJson: #"{"call_id":"call_compat","status":"bogus"}"#
-        )
-        XCTAssertEqual((try decodeObject(permInvalidRaw)["error"] as? [String: Any])?["code"] as? Int, 1002)
-        let permDisableRaw = await AppActorUIPlugin.shared.execute(
-            method: "set_permission_handler_enabled",
-            withJson: #"{"enabled":false}"#
-        )
-        XCTAssertEqual(try decodeObject(permDisableRaw)["success"] as? Bool, true)
-
+    func testURLOpenerSingleCompletionAndDisableCancellation() async throws {
         _ = await AppActorUIPlugin.shared.execute(
             method: "set_url_opener_enabled",
             withJson: #"{"enabled":true}"#
@@ -360,85 +339,107 @@ final class AppActorUIPluginTests: XCTestCase {
         XCTAssertEqual(newestObj["state"] as? String, "dismissed")
     }
 
+    private func assertScreenEvent(
+        _ event: ScreenEvent, _ golden: String, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let payload = ScreenEventPayload(presentationId: "p", event: event)
+        let json = try XCTUnwrap(UIPluginCoder.encodeJSONString(payload), file: file, line: line)
+        XCTAssertEqual(try decodeObject(json) as NSDictionary, try decodeObject(golden) as NSDictionary,
+                       file: file, line: line)
+    }
+
+    func testPurchaseEventGoldenJSON() throws {
+        try assertScreenEvent(
+            .purchase(.init(status: .success, packageKey: "annual", productId: "sku",
+                            transactionId: "t1", activeEntitlementKeys: ["pro", "ads"])),
+            #"{"presentation_id":"p","type":"purchase","outcome":"success","package_key":"annual","product_id":"sku","transaction_id":"t1","active_entitlement_keys":["ads","pro"],"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .purchase(.init(status: .success, packageKey: "annual", productId: "sku", activeEntitlementKeys: [])),
+            #"{"presentation_id":"p","type":"purchase","outcome":"success","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":[],"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .purchase(.init(status: .queued, packageKey: "annual", productId: "sku", transactionId: "t2")),
+            #"{"presentation_id":"p","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":"t2","active_entitlement_keys":null,"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .purchase(.init(status: .queued, packageKey: "annual", productId: "sku", activeEntitlementKeys: [])),
+            #"{"presentation_id":"p","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":[],"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .purchase(.init(status: .queued, packageKey: "annual", productId: "sku",
+                            transactionId: "t3", activeEntitlementKeys: ["pro", "ads"])),
+            #"{"presentation_id":"p","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":"t3","active_entitlement_keys":["ads","pro"],"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .purchase(.init(status: .pending, packageKey: "annual", productId: "sku")),
+            #"{"presentation_id":"p","type":"purchase","outcome":"pending","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .purchase(.init(status: .cancelled, packageKey: "annual", productId: "sku")),
+            #"{"presentation_id":"p","type":"purchase","outcome":"cancelled","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .purchase(.init(status: .failed, packageKey: "annual", productId: "sku",
+                            code: "PURCHASE_FAILED", message: "declined")),
+            #"{"presentation_id":"p","type":"purchase","outcome":"failed","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":"PURCHASE_FAILED","message":"declined"}"#
+        )
+    }
+
+    func testRestoreEventGoldenJSON() throws {
+        try assertScreenEvent(
+            .restore(.init(status: .success, activeEntitlementKeys: ["pro", "ads"])),
+            #"{"presentation_id":"p","type":"restore","outcome":"success","active_entitlement_count":2,"active_entitlement_keys":["ads","pro"],"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .restore(.init(status: .success, activeEntitlementKeys: [])),
+            #"{"presentation_id":"p","type":"restore","outcome":"success","active_entitlement_count":0,"active_entitlement_keys":[],"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .restore(.init(status: .cancelled)),
+            #"{"presentation_id":"p","type":"restore","outcome":"cancelled","active_entitlement_count":null,"active_entitlement_keys":null,"code":null,"message":null}"#
+        )
+        try assertScreenEvent(
+            .restore(.init(status: .failed, code: "RESTORE_FAILED", message: "offline")),
+            #"{"presentation_id":"p","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":"RESTORE_FAILED","message":"offline"}"#
+        )
+        try assertScreenEvent(
+            .restore(.init(status: .failed, message: "offline")),
+            #"{"presentation_id":"p","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":null,"message":"offline"}"#
+        )
+    }
+
     func testScreenEventEncodingMatchesContract() throws {
-        let events: [ScreenEvent] = [
-            .presented,
-            .dismissed,
-            .purchase(.success(packageKey: "annual", transactionId: "tx_1")),
-            .purchase(.queued(packageKey: "annual", transactionId: "tx_2")),
-            .purchase(.pending(packageKey: "monthly")),
-            .purchase(.cancelled(packageKey: "monthly")),
-            .purchase(.failed(packageKey: "annual", message: "declined")),
-            .restore(.success(activeEntitlementCount: 2)),
-            .restore(.cancelled),
-            .restore(.failed(message: "offline")),
+        try assertScreenEvent(.presented, #"{"presentation_id":"p","type":"presented"}"#)
+        try assertScreenEvent(.dismissed, #"{"presentation_id":"p","type":"dismissed"}"#)
+        try assertScreenEvent(
             .customActionCompleted(name: "sync", value: "done"),
+            #"{"presentation_id":"p","type":"custom_action_completed","name":"sync","value":"done"}"#
+        )
+        try assertScreenEvent(
             .customActionFailed(name: "sync", message: "timeout"),
+            #"{"presentation_id":"p","type":"custom_action_failed","name":"sync","message":"timeout"}"#
+        )
+        try assertScreenEvent(
             .flowRequested(flowId: "flow_2"),
+            #"{"presentation_id":"p","type":"flow_requested","flow_id":"flow_2"}"#
+        )
+        try assertScreenEvent(
             .offerCodeRedemptionRequested,
+            #"{"presentation_id":"p","type":"offer_code_redemption_requested"}"#
+        )
+        try assertScreenEvent(
             .manageSubscriptionsRequested,
+            #"{"presentation_id":"p","type":"manage_subscriptions_requested"}"#
+        )
+        try assertScreenEvent(
             .customAction(name: "login_tapped", payload: "home"),
+            #"{"presentation_id":"p","type":"custom_action","name":"login_tapped","payload":"home"}"#
+        )
+        try assertScreenEvent(
             .customAction(name: "skip", payload: nil),
-        ]
-
-        let encoded = try events.map { event -> [String: Any] in
-            let payload = ScreenEventPayload(presentationId: "pres_1", event: event)
-            let json = try XCTUnwrap(UIPluginCoder.encodeJSONString(payload))
-            return try decodeObject(json)
-        }
-
-        XCTAssertEqual(encoded[0]["type"] as? String, "presented")
-        XCTAssertEqual(encoded[1]["type"] as? String, "dismissed")
-        XCTAssertEqual(encoded[2]["outcome"] as? String, "success")
-        XCTAssertEqual(encoded[2]["package_key"] as? String, "annual")
-        XCTAssertEqual(encoded[2]["transaction_id"] as? String, "tx_1")
-        XCTAssertEqual(encoded[3]["outcome"] as? String, "queued")
-        XCTAssertEqual(encoded[4]["outcome"] as? String, "pending")
-        XCTAssertEqual(encoded[5]["outcome"] as? String, "cancelled")
-        XCTAssertEqual(encoded[6]["outcome"] as? String, "failed")
-        XCTAssertEqual(encoded[6]["message"] as? String, "declined")
-        XCTAssertEqual(encoded[7]["type"] as? String, "restore")
-        XCTAssertEqual(encoded[7]["active_entitlement_count"] as? Int, 2)
-        XCTAssertEqual(encoded[8]["outcome"] as? String, "cancelled")
-        XCTAssertEqual(encoded[9]["message"] as? String, "offline")
-        XCTAssertEqual(encoded[10]["type"] as? String, "custom_action_completed")
-        XCTAssertEqual(encoded[10]["value"] as? String, "done")
-        XCTAssertEqual(encoded[11]["type"] as? String, "custom_action_failed")
-        XCTAssertEqual(encoded[11]["message"] as? String, "timeout")
-        XCTAssertEqual(encoded[12]["type"] as? String, "flow_requested")
-        XCTAssertEqual(encoded[12]["flow_id"] as? String, "flow_2")
-        XCTAssertEqual(encoded[13]["type"] as? String, "offer_code_redemption_requested")
-        XCTAssertEqual(encoded[14]["type"] as? String, "manage_subscriptions_requested")
-        XCTAssertEqual(encoded[15]["type"] as? String, "custom_action")
-        XCTAssertEqual(encoded[15]["name"] as? String, "login_tapped")
-        XCTAssertEqual(encoded[15]["payload"] as? String, "home")
-        XCTAssertEqual(encoded[16]["type"] as? String, "custom_action")
-        XCTAssertEqual(encoded[16]["name"] as? String, "skip")
-        XCTAssertNil(encoded[16]["payload"])
-
-        let expectedPurchaseKeys: Set<String> = [
-            "presentation_id", "type", "outcome", "package_key", "product_id",
-            "transaction_id", "active_entitlement_keys", "code", "message",
-        ]
-        for idx in 2...6 {
-            XCTAssertEqual(Set(encoded[idx].keys), expectedPurchaseKeys)
-            XCTAssertTrue(encoded[idx]["product_id"] is NSNull)
-            XCTAssertTrue(encoded[idx]["active_entitlement_keys"] is NSNull)
-            XCTAssertTrue(encoded[idx]["code"] is NSNull)
-        }
-        XCTAssertTrue(encoded[4]["transaction_id"] is NSNull)
-        XCTAssertTrue(encoded[4]["message"] is NSNull)
-
-        let expectedRestoreKeys: Set<String> = [
-            "presentation_id", "type", "outcome", "active_entitlement_count",
-            "active_entitlement_keys", "message",
-        ]
-        for idx in 7...9 {
-            XCTAssertEqual(Set(encoded[idx].keys), expectedRestoreKeys)
-            XCTAssertTrue(encoded[idx]["active_entitlement_keys"] is NSNull)
-        }
-        XCTAssertTrue(encoded[8]["active_entitlement_count"] is NSNull)
-        XCTAssertTrue(encoded[8]["message"] is NSNull)
+            #"{"presentation_id":"p","type":"custom_action","name":"skip"}"#
+        )
     }
 
     func testTimeoutBoundsValidation() async throws {
@@ -468,18 +469,31 @@ final class AppActorUIPluginTests: XCTestCase {
             withJson: #"{"name":"host.echo"}"#
         )
         let handler = try XCTUnwrap(AppActorUI.shared.actionRegistry.customActionHandler(named: "host.echo"))
+        let session = try ScreenPresentationSession(
+            flow: .init(
+                schemaVersion: "1.0", compilerDigest: "test", minSdkVersion: "0.0.1", capabilities: [],
+                id: "echo", language: "en", direction: .ltr, entry: "s1",
+                screens: [.init(id: "s1"), .init(id: "next")]
+            ),
+            actionRegistry: AppActorUI.shared.actionRegistry
+        )
 
         let plainTask = Task {
-            await handler(ScreenActionContext(name: "host.echo", screenId: "s1", params: ["payload": .string("plain")]))
+            await session.dispatchAction(.object([
+                "type": .string("customAction"), "name": .string("host.echo"),
+                "payload": .string("hello"), "screen": .string("next"), "stack": .string("push")
+            ]))
         }
         let plainEvent = try decodeObject(await recorder.nextEvent(named: "screen_action_requested").json)
-        XCTAssertEqual(plainEvent["payload"] as? String, "plain")
+        XCTAssertEqual(plainEvent["payload"] as? String, "hello")
         XCTAssertEqual((plainEvent["params"] as? [String: Any])?.isEmpty, true)
+        XCTAssertEqual(session.activeScreen?.id, "s1")
         _ = await AppActorUIPlugin.shared.execute(
             method: "complete_screen_action",
             withJson: "{\"call_id\":\"\(plainEvent["call_id"] as! String)\",\"status\":\"completed\"}"
         )
-        _ = await plainTask.value
+        await plainTask.value
+        XCTAssertEqual(session.navigationState.stack, ["s1", "next"])
 
         let jsonRawPayload = #"{"tier":"pro","count":3,"enabled":true,"extra":null}"#
         let objTask = Task {
@@ -499,7 +513,10 @@ final class AppActorUIPluginTests: XCTestCase {
         _ = await objTask.value
 
         let emptyTask = Task {
-            await handler(ScreenActionContext(name: "host.echo", screenId: "s1", params: [:]))
+            await session.dispatchAction(.object([
+                "type": .string("customAction"), "name": .string("host.echo"),
+                "flow": .string("external"), "stack": .string("push")
+            ]))
         }
         let emptyEvent = try decodeObject(await recorder.nextEvent(named: "screen_action_requested").json)
         XCTAssertEqual((emptyEvent["params"] as? [String: Any])?.isEmpty, true)
@@ -508,7 +525,7 @@ final class AppActorUIPluginTests: XCTestCase {
             method: "complete_screen_action",
             withJson: "{\"call_id\":\"\(emptyEvent["call_id"] as! String)\",\"status\":\"completed\"}"
         )
-        _ = await emptyTask.value
+        await emptyTask.value
     }
 
     func testHttpsDeepLinkFlagPreserved() async throws {
@@ -580,7 +597,6 @@ final class AppActorUIPluginTests: XCTestCase {
             ("recover_presentation", #"{"presentation_id":"   "}"#),
             ("complete_screen_action", #"{"call_id":"   ","status":"completed"}"#),
             ("complete_screen_action", #"{"call_id":"call_1","action_id":"   ","status":"completed"}"#),
-            ("complete_permission_request", #"{"call_id":"   ","status":"granted"}"#),
             ("complete_url_open", #"{"call_id":"   ","opened":true}"#),
         ]
         for (method, payload) in blankChecks {

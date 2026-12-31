@@ -7,7 +7,6 @@
       "preview_presentation",
       "preload_placement",
       "custom_actions",
-      "permission_requests",
       "external_url_handler",
       "offline_fallbacks",
       "screen_events"
@@ -23,8 +22,6 @@
       "register_screen_action",
       "unregister_screen_action",
       "complete_screen_action",
-      "set_permission_handler_enabled",
-      "complete_permission_request",
       "set_url_opener_enabled",
       "complete_url_open",
       "recover_presentation"
@@ -32,7 +29,6 @@
     "events": [
       "screen_event",
       "screen_action_requested",
-      "screen_permission_requested",
       "screen_url_open_requested"
     ],
     "error_codes": {

@@ -142,7 +142,13 @@ final class ButtonOffsetDismissAndAutoDismissTests: XCTestCase {
         )
         await successSession.performPurchase(actionDict: ["type": .string("purchase"), "package": .string("annual")])
         XCTAssertTrue(successSession.isDismissed)
-        XCTAssertEqual(successEvents, [.purchase(.success(packageKey: "annual", transactionId: "tx_1")), .dismissed])
+        XCTAssertEqual(successEvents, [
+            .purchase(.init(
+                status: .success, packageKey: "annual", productId: "prod_annual",
+                transactionId: "tx_1", activeEntitlementKeys: ["pro"]
+            )),
+            .dismissed
+        ])
 
         var queuedEvents: [ScreenEvent] = []
         let queuedSession = try makeSession(
@@ -152,7 +158,10 @@ final class ButtonOffsetDismissAndAutoDismissTests: XCTestCase {
         )
         await queuedSession.performPurchase(actionDict: ["type": .string("purchase"), "package": .string("annual")])
         XCTAssertTrue(queuedSession.isDismissed)
-        XCTAssertEqual(queuedEvents, [.purchase(.queued(packageKey: "annual", transactionId: "tx_1")), .dismissed])
+        XCTAssertEqual(queuedEvents, [
+            .purchase(.init(status: .queued, packageKey: "annual", productId: "prod_annual", transactionId: "tx_1")),
+            .dismissed
+        ])
 
         var restoreEvents: [ScreenEvent] = []
         let restoreSession = try makeSession(
@@ -163,7 +172,7 @@ final class ButtonOffsetDismissAndAutoDismissTests: XCTestCase {
         )
         await restoreSession.performRestore()
         XCTAssertTrue(restoreSession.isDismissed)
-        XCTAssertEqual(restoreEvents, [.restore(.success(activeEntitlementCount: 1)), .dismissed])
+        XCTAssertEqual(restoreEvents, [.restore(.init(status: .success, activeEntitlementKeys: ["pro"])), .dismissed])
 
         // Keep open on .cancelled, .pending, .failed, and .restore(.success(0)).
         let stayOpenPurchaseResults: [@Sendable () throws -> AppActorPurchaseResult] = [

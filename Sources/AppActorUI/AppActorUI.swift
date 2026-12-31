@@ -328,7 +328,7 @@ public final class AppActorUI {
     ///   - attributes: Targeting attributes evaluated locally against placement rules.
     ///   - deadline: Optional timeout in seconds for resolving the placement.
     ///   - animated: Whether to animate the modal presentation.
-    ///   - dismissOnPurchase: When `true` (default), auto-dismisses after `.purchase(.success)`, `.purchase(.queued)`, or `.restore(.success)` with active entitlements.
+    ///   - dismissOnPurchase: When `true` (default), auto-dismisses after a successful or queued purchase, or a successful restore with active entitlements.
     ///   - onEvent: Optional main-actor callback receiving lifecycle, purchase, restore, and action events.
     /// - Returns: `.success` when presented, or `.failure` with a `ScreenError`.
     @discardableResult
@@ -360,7 +360,7 @@ public final class AppActorUI {
     ///   - presenter: Optional UIKit view controller to present from. Uses the active key window's top controller when `nil`.
     ///   - deadline: Optional timeout in seconds for resolving the preview.
     ///   - animated: Whether to animate the modal presentation.
-    ///   - dismissOnPurchase: When `true` (default), auto-dismisses after `.purchase(.success)`, `.purchase(.queued)`, or `.restore(.success)` with active entitlements.
+    ///   - dismissOnPurchase: When `true` (default), auto-dismisses after a successful or queued purchase, or a successful restore with active entitlements.
     ///   - onEvent: Optional main-actor callback receiving lifecycle, purchase, restore, and action events.
     /// - Returns: `.success` when presented, or `.failure` with a `ScreenError`.
     @discardableResult
@@ -780,7 +780,7 @@ public final class AppActorUI {
                 apiKey: snapshot.apiKey,
                 environment: configuration.environment
             )
-            if configuration.environment.supportsCatalogManifest {
+            if configuration.environment == .production {
                 queue = ScreenTelemetryQueue(
                     baseURL: snapshot.baseURL,
                     apiKey: snapshot.apiKey,

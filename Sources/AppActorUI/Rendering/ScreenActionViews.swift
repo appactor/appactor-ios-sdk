@@ -91,11 +91,10 @@ struct ScreenButtonView: View {
         )
         let onTapDict = resolvedAction?.objectValue
         let actionType = onTapDict?["type"]?.stringValue
-        let isNavigate = actionType == "navigate"
+        let requiresGates = ScreenActionEvent.requiresGateValidation(onTapDict)
         let isClose = actionType == "close"
         let isStoreAction = actionType == "purchase" || actionType == "restore"
-        let waits = node.bool("waits") ?? isNavigate
-        let checksGates = enabled && isNavigate && waits
+        let checksGates = enabled && (actionType == "navigate" ? (node.bool("waits") ?? true) : requiresGates)
         let gateResult = checksGates
             ? session.validateCurrentScreenGates(publishErrors: false, announceFailure: false)
             : .valid
@@ -202,7 +201,7 @@ struct ScreenButtonView: View {
                 reduceMotion: reduceMotion
             )
         )
-        // Gate-held `navigate` buttons remain tappable so tapping surfaces inline validation errors.
+        // Gate-held buttons remain tappable so tapping surfaces inline validation errors.
         .disabled(!enabled || blockedByStore || busy || nodeBusy || !isVisuallyOpaque)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
         .accessibilityRemoveTraits(isSelected ? [] : .isSelected)

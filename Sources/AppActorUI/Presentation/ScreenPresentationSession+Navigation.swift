@@ -20,8 +20,8 @@ extension ScreenPresentationSession {
             suppressedStaleActionCount += 1
             return
         }
-        let actionType = action.objectValue?["type"]?.stringValue
-        if actionType == "navigate" {
+        let requiresGates = ScreenActionEvent.requiresGateValidation(action.objectValue)
+        if requiresGates {
             guard !isDismissed else { return }
             let validation = validateCurrentScreenGates(publishErrors: true, announceFailure: true)
             if !validation.isValid {
@@ -34,7 +34,7 @@ extension ScreenPresentationSession {
             await defaultRouter?.dispatch(
                 action,
                 sourceNodeId: sourceNodeId,
-                gatesAlreadyValidated: actionType == "navigate"
+                gatesAlreadyValidated: requiresGates
             )
         }
     }
@@ -50,6 +50,10 @@ extension ScreenPresentationSession {
         _ actionDict: [String: JSONValue],
         gatesAlreadyValidated: Bool
     ) async -> NavigationStepResult {
+        // AutoNavigate can fire while the first frame is still committing.
+        if let impressionCommitTask {
+            _ = await impressionCommitTask.value
+        }
         guard !isDismissed else {
             return NavigationStepResult(ok: false, state: navigationState, reason: .unsupportedAction)
         }
@@ -137,7 +141,6 @@ extension ScreenPresentationSession {
         if previousScreenId != nextScreenId || result.dismissedFlow {
             advanceScreenGeneration()
             autoNavigateController.cancel()
-            cancelOnAppearTask()
             cancelPendingCustomActions()
         }
 
@@ -146,7 +149,7 @@ extension ScreenPresentationSession {
             focusedFieldRequest = nil
             activeKeyboardDoneFieldId = nil
             navigationState = result.state
-            await dismiss()
+            await dismiss(reason: .userDismissed)
             return result
         }
 
@@ -166,7 +169,16 @@ extension ScreenPresentationSession {
                 _ = reconcileSelectedPackage(for: nextScreen)
                 syncActiveChoiceGroupStateVars(for: nextScreen)
                 startAutoNavigateIfNeeded(for: nextScreen)
-                startOnAppearIfNeeded(for: nextScreen)
+                if let preparedPresentation {
+                    let kind: ScreenStepTransition
+                    switch actionType {
+                    case "openSheet": kind = .openSheet
+                    case "dismissSheet": kind = .dismissSheet
+                    case "back": kind = isDismissingSheet ? .dismissSheet : .back
+                    default: kind = .forward
+                    }
+                    await preparedPresentation.recordStepTransition(to: nextScreen.id, kind: kind)
+                }
             }
         }
         return result
@@ -197,61 +209,11 @@ extension ScreenPresentationSession {
     func syncAutoNavigateLifecycle() {
         if isDismissed {
             autoNavigateController.cancel()
-            cancelOnAppearTask()
         } else if shouldPauseAutoNavigate {
             autoNavigateController.pause()
-            cancelOnAppearTask()
         } else if autoNavigateController.isActive && !isStoreActionInFlight {
             autoNavigateController.resume()
         }
-    }
-
-    func startOnAppearIfNeeded(for screen: ResolvedScreen?) {
-        guard let screen,
-              let onAppear = screen.onAppear,
-              canCommitVisibleImpression,
-              !firedOnAppearScreenIds.contains(screen.id) else {
-            return
-        }
-        if onAppearTaskScreenId == screen.id && onAppearTask != nil {
-            return
-        }
-        cancelOnAppearTask()
-        let originatingGeneration = screenGeneration
-        let screenId = screen.id
-        let delayMs = onAppear.delayMs
-        let action = onAppear.action
-        let sleepFn = onAppearSleepMs
-        onAppearTaskScreenId = screenId
-        onAppearTask = Task { @MainActor [weak self] in
-            if delayMs > 0 {
-                let roundedMs = UInt64(min(delayMs.rounded(.up), Double(UInt64.max / 1_000_000)))
-                do {
-                    try await sleepFn(roundedMs)
-                } catch {
-                    return
-                }
-            }
-            guard !Task.isCancelled,
-                  let self,
-                  !self.isDismissed,
-                  self.canCommitVisibleImpression,
-                  self.screenGeneration == originatingGeneration,
-                  self.activeScreen?.id == screenId,
-                  !self.firedOnAppearScreenIds.contains(screenId) else {
-                return
-            }
-            self.onAppearTask = nil
-            self.onAppearTaskScreenId = nil
-            self.markOnAppearFired(for: screenId)
-            await self.dispatchAction(.object(action), sourceNodeId: "onAppear:\(screenId)")
-        }
-    }
-
-    func cancelOnAppearTask() {
-        onAppearTask?.cancel()
-        onAppearTask = nil
-        onAppearTaskScreenId = nil
     }
 
     private func resolveRouteTarget(

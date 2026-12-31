@@ -252,11 +252,7 @@ struct ScreenPlacementLoaderView: View {
         guard !session.hasCommittedImpression else { return }
         await session.cancelIfUnexposed()
         #else
-        if session.hasCommittedImpression && !session.isDismissed {
-            await session.dismiss()
-        } else if !session.hasCommittedImpression {
-            await session.cancelIfUnexposed()
-        }
+        await session.dismiss(reason: .userDismissed)
         #endif
     }
 }
@@ -335,11 +331,7 @@ private struct ScreenPresentationVisibilityObserver: UIViewControllerRepresentab
                 if presentedViewController == nil && !session.isDismissed {
                     Task { @MainActor [session] in
                         guard !session.isDismissed else { return }
-                        if session.hasCommittedImpression {
-                            await session.dismiss()
-                        } else {
-                            await session.cancelIfUnexposed()
-                        }
+                        await session.dismiss(reason: .userDismissed)
                     }
                 }
             }
@@ -461,7 +453,7 @@ private struct AppActorScreenPresenterModifier: ViewModifier {
         session = nil
         guard !active.isDismissed else { return }
         Task { @MainActor in
-            await active.dismissOrCancel()
+            await active.dismiss(reason: .userDismissed)
         }
     }
 
@@ -469,7 +461,7 @@ private struct AppActorScreenPresenterModifier: ViewModifier {
         clearSessionIfMatching(active)
         guard !active.isDismissed else { return }
         Task { @MainActor in
-            await active.dismissOrCancel()
+            await active.dismiss(reason: .userDismissed)
         }
     }
 }
@@ -693,12 +685,10 @@ final class ScreenHostingController: UIHostingController<AnyView>, UIAdaptivePre
             if interactiveSheet {
                 await session.handleInteractiveSheetDismiss()
                 if !session.isDismissed {
-                    await session.dismiss()
+                    await session.dismiss(reason: .userDismissed)
                 }
-            } else if session.hasCommittedImpression {
-                await session.dismiss()
             } else {
-                await session.cancelIfUnexposed()
+                await session.dismiss(reason: .userDismissed)
             }
             onDismissComplete()
         }

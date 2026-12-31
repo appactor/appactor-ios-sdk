@@ -1,4 +1,5 @@
 import XCTest
+import enum StoreKit.StoreKitError
 import CryptoKit
 import os
 import zlib
@@ -21,7 +22,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         }
     }
 
-    // MARK: - 1. Custom Action 15s Timeout, Correlation & Permission/OAuth Outside Cap
+    // MARK: - 1. Custom Actions, Post-Action Navigation & OAuth
 
     @MainActor
     func testCustomActionTimeoutLateSuppressionAndCorrelation() async throws {
@@ -52,9 +53,10 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
 
         // Ordinary custom action times out cleanly and releases button in-flight guard.
         await session.dispatchAction(
-            .object(["type": .string("customAction"), "name": .string("slow")]),
+            .object(["type": .string("customAction"), "name": .string("slow"), "screen": .string("other")]),
             sourceNodeId: "btn-slow"
         )
+        XCTAssertEqual(session.activeScreen?.id, "home")
         XCTAssertFalse(session.inFlightNodeIds.contains("btn-slow"))
         XCTAssertEqual(session.lastCustomActionResult?.status, .failed)
         XCTAssertEqual(completedResults.count, 1)
@@ -67,6 +69,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
 
         // Wait for late handler result and ensure it is suppressed with zero second transition/callback.
         try await Task.sleep(for: .milliseconds(260))
+        XCTAssertEqual(session.activeScreen?.id, "home")
         XCTAssertEqual(completedResults.count, 1)
         XCTAssertEqual(capturedEvents.count, 1)
         XCTAssertEqual(session.lastCustomActionResult?.status, .failed)
@@ -142,6 +145,177 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
                 status: .completed
             )
         ))
+    }
+
+    @MainActor
+    func testOnlyCompletedCustomActionNavigatesAndRequestsFlows() async throws {
+        let flow = Self.makeFlow(screens: [ResolvedScreen(id: "start"), ResolvedScreen(id: "next")])
+        let cases: [(ScreenCustomActionResult, [ScreenEvent])] = [
+            (.completed(value: "ok"), [.customActionCompleted(name: "sync", value: "ok")]),
+            (.failed(message: "error"), [.customActionFailed(name: "sync", message: "error")]),
+            (.cancelled, []), (.denied, []), (.restricted, []), (.unavailable, []), (.ignored, [])
+        ]
+        for (result, expectedEvents) in cases {
+            let registry = ScreenActionRegistry()
+            registry.registerScreenAction(name: "sync") { context in
+                XCTAssertEqual(context.payload, "hello")
+                XCTAssertEqual(context.params, ["payload": .string("hello")])
+                return result
+            }
+            var events: [ScreenEvent] = []
+            let session = try ScreenPresentationSession(
+                flow: flow, actionRegistry: registry, onEvent: { events.append($0) }
+            )
+            let completed = result.actionStatus == .completed
+            for target in ["flow", "screen"] {
+                events.removeAll()
+                await session.dispatchAction(.object([
+                    "type": .string("customAction"), "name": .string("sync"),
+                    "payload": .string("hello"), target: .string("next"), "stack": .string("push")
+                ]), sourceNodeId: "custom-btn")
+                XCTAssertEqual(session.lastCustomActionResult?.status, result.actionStatus)
+                let flowEvents: [ScreenEvent] = completed && target == "flow" ? [.flowRequested(flowId: "next")] : []
+                XCTAssertEqual(events, expectedEvents + flowEvents, "\(result), \(target)")
+                let pushes = completed && target == "screen"
+                XCTAssertEqual(session.navigationState.stack, pushes ? ["start", "next"] : ["start"], "\(result)")
+            }
+        }
+    }
+
+    @MainActor
+    func testCustomActionPostActionNavigationGuards() async throws {
+        let screens = [
+            ResolvedScreen(id: "start", presentation: .fullscreen),
+            ResolvedScreen(id: "next", presentation: .fullscreen)
+        ]
+
+        // customAction does NOT navigate if dismissed while pending.
+        let dismissGate = AsyncGate()
+        let dismissRegistry = ScreenActionRegistry()
+        dismissRegistry.registerScreenAction(name: "waitDismiss") { _ in
+            await dismissGate.wait()
+            return .completed()
+        }
+        let dismissSession = try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: screens),
+            actionRegistry: dismissRegistry
+        )
+        let customTask = Task { @MainActor in
+            await dismissSession.dispatchAction(.object([
+                "type": .string("customAction"),
+                "name": .string("waitDismiss"),
+                "screen": .string("next")
+            ]), sourceNodeId: "wait-btn")
+        }
+        await Task.yield()
+        await dismissSession.dismiss()
+        await dismissGate.open()
+        await customTask.value
+        XCTAssertTrue(dismissSession.isDismissed)
+        XCTAssertEqual(dismissSession.navigationState.stack, ["start"])
+
+        // Passive listeners and fallback handlers cannot authorize navigation.
+        var events: [ScreenEvent] = []
+        var fallbackFinished = false
+        let fallbackSession = try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: screens),
+            fallbackActionHandler: { _ in fallbackFinished = true },
+            onEvent: { events.append($0) }
+        )
+        await fallbackSession.dispatchAction(.object([
+            "type": .string("customAction"),
+            "name": .string("unregistered"),
+            "screen": .string("next")
+        ]), sourceNodeId: "fb-btn")
+        XCTAssertTrue(fallbackFinished)
+        XCTAssertEqual(events, [.customAction(name: "unregistered", payload: nil)])
+        XCTAssertNil(fallbackSession.lastCustomActionResult)
+        XCTAssertEqual(fallbackSession.activeScreen?.id, "start")
+    }
+
+    @MainActor
+    func testCustomActionValidatesRequiredFieldsBeforeInvokingHandler() async throws {
+        let gatedScreen = ResolvedScreen(
+            id: "gated",
+            presentation: .fullscreen,
+            gates: [
+                .object([
+                    "kind": .string("field"), "name": .string("email"),
+                    "inputType": .string("email"), "required": .bool(true)
+                ]),
+                .object([
+                    "kind": .string("choice"),
+                    "name": .string("goal"),
+                    "values": .array([.string("a"), .string("b")]),
+                    "default": .array([]),
+                    "minAnswers": .int(1),
+                    "label": .string("Goal")
+                ])
+            ]
+        )
+        let screens = [
+            gatedScreen,
+            ResolvedScreen(id: "next", presentation: .fullscreen)
+        ]
+
+        let customRegistry = ScreenActionRegistry()
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        customRegistry.registerScreenAction(name: "sync") { _ in
+            calls.withLock { $0 += 1 }
+            return .completed()
+        }
+        var events: [ScreenEvent] = []
+        let customSession = try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: screens),
+            actionRegistry: customRegistry,
+            onEvent: { events.append($0) }
+        )
+        let action: JSONValue = .object([
+            "type": .string("customAction"),
+            "name": .string("sync"),
+            "screen": .string("next")
+        ])
+        await customSession.dispatchAction(action)
+        XCTAssertEqual(Set(customSession.validationErrors.keys), ["email", "goal"])
+        XCTAssertEqual(customSession.activeScreen?.id, "gated")
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+
+        customSession.setTextFieldValue("email", value: "user@example.com")
+        await customSession.dispatchAction(.object([
+            "type": .string("customAction"), "name": .string("sync"), "flow": .string("external")
+        ]))
+        XCTAssertNotNil(customSession.validationErrors["goal"])
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+        XCTAssertTrue(events.isEmpty)
+
+        customSession.setChoiceSelection("goal", values: ["a"])
+        await customSession.dispatchAction(action)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        XCTAssertEqual(customSession.activeScreen?.id, "next")
+        XCTAssertTrue(customSession.validationErrors.isEmpty)
+    }
+
+    @MainActor
+    func testCustomActionWithoutTargetSkipsRequiredFieldValidation() async throws {
+        let screen = ResolvedScreen(id: "gated", presentation: .fullscreen, gates: [
+            .object([
+                "kind": .string("field"), "name": .string("email"),
+                "inputType": .string("email"), "required": .bool(true)
+            ])
+        ])
+        let registry = ScreenActionRegistry()
+        registry.registerScreenAction(name: "skip") { context in
+            XCTAssertEqual(context.params["payload"], .string(#"{"step":1}"#))
+            return .completed()
+        }
+        let session = try ScreenPresentationSession(flow: Self.makeFlow(screens: [screen]), actionRegistry: registry)
+
+        await session.dispatchAction(.object([
+            "type": .string("customAction"), "name": .string("skip"),
+            "payload": .object(["step": .int(1)])
+        ]))
+        XCTAssertEqual(session.lastCustomActionResult?.status, .completed)
+        XCTAssertTrue(session.validationErrors.isEmpty)
     }
 
     @MainActor
@@ -322,7 +496,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         await session.performPurchase(actionDict: ["type": .string("purchase"), "package": .string("annual")])
         XCTAssertNil(session.pendingPriceChangeConfirmation)
         XCTAssertEqual(purchaseCalls, 1)
-        XCTAssertEqual(session.lastPurchaseOutcome, .success(packageKey: "annual", transactionId: nil))
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(status: .success, packageKey: "annual", productId: "prod_annual", activeEntitlementKeys: []))
 
         // 2) Same package.id, different price -> blocks purchase until user confirms; cancel aborts.
         liveTerms = AppActorScreenPackageTerms(
@@ -338,7 +512,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertEqual(purchaseCalls, 1)
         session.cancelPendingPriceChange()
         XCTAssertEqual(purchaseCalls, 1)
-        XCTAssertEqual(session.lastPurchaseOutcome, .cancelled(packageKey: "annual"))
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(status: .cancelled, packageKey: "annual", productId: "prod_annual"))
 
         // 3) Same package.id, different currency -> blocks purchase; confirm executes once.
         liveTerms = AppActorScreenPackageTerms(
@@ -354,7 +528,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertEqual(purchaseCalls, 1)
         await session.confirmPendingPriceChange()
         XCTAssertEqual(purchaseCalls, 2)
-        XCTAssertEqual(session.lastPurchaseOutcome, .success(packageKey: "annual", transactionId: nil))
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(status: .success, packageKey: "annual", productId: "prod_annual", activeEntitlementKeys: []))
 
         // 4) Same package.id/price/currency, lost intro trial eligibility -> blocks purchase until confirmed.
         liveTerms = AppActorScreenPackageTerms(
@@ -468,33 +642,249 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             .completed
         )
 
-        let info = Self.emptyCustomerInfo()
-        let tx = AppActorPurchaseInfo(
-            store: .appStore,
-            productId: "prod_annual",
-            transactionId: "tx-1",
-            originalTransactionId: "otx-1",
-            purchaseDate: Date(timeIntervalSince1970: 1_700_000_000),
-            isSandbox: true,
-            quantity: 1
+        let info = Self.emptyCustomerInfo(activeEntitlements: ["pro", "ads"])
+        let tx = AppActorPurchaseInfo(store: .appStore, productId: "store_sku", transactionId: "tx-1")
+        func map(_ result: AppActorPurchaseResult) -> ScreenPurchaseOutcome {
+            ScreenCheckoutClient.mapPurchaseResult(result, packageKey: "annual", productId: "fallback")
+        }
+
+        let success = map(.success(customerInfo: info, purchaseInfo: tx))
+        let queued = map(.queued(customerInfo: info, purchaseInfo: tx))
+        XCTAssertEqual(success.status, .success)
+        XCTAssertEqual(queued.status, .queued)
+        for outcome in [success, queued] {
+            XCTAssertEqual(outcome.packageKey, "annual")
+            XCTAssertEqual(outcome.productId, "store_sku")
+            XCTAssertEqual(outcome.transactionId, "tx-1")
+            XCTAssertEqual(outcome.activeEntitlementKeys, ["ads", "pro"])
+        }
+        let empty = Self.emptyCustomerInfo()
+        XCTAssertEqual(map(.success(customerInfo: empty, purchaseInfo: nil)).activeEntitlementKeys, [])
+        XCTAssertEqual(map(.queued(customerInfo: empty, purchaseInfo: nil)).activeEntitlementKeys, [])
+        let unverified = map(.queued(customerInfo: nil, purchaseInfo: tx))
+        XCTAssertNil(unverified.activeEntitlementKeys)
+        XCTAssertEqual(unverified.transactionId, "tx-1")
+        XCTAssertEqual(map(.queued(customerInfo: nil, purchaseInfo: nil)).productId, "fallback")
+
+        let failed = ScreenCheckoutClient.mapPurchaseError(
+            AppActorError.validationError("declined"), packageKey: "annual", productId: "fallback"
         )
-        let outcomes: [ScreenPurchaseOutcome] = [
-            ScreenCheckoutClient.mapPurchaseResult(.success(customerInfo: info, purchaseInfo: tx), packageKey: "annual"),
-            ScreenCheckoutClient.mapPurchaseResult(.queued(customerInfo: nil, purchaseInfo: tx), packageKey: "annual"),
-            ScreenCheckoutClient.mapPurchaseResult(.pending, packageKey: "annual"),
-            ScreenCheckoutClient.mapPurchaseResult(.cancelled, packageKey: "annual"),
-            ScreenCheckoutClient.mapPurchaseError(NSError(domain: "test", code: 42), packageKey: "annual")
-        ]
-        XCTAssertEqual(outcomes.map(\.label), ["success", "queued", "pending", "cancelled", "failed"])
-        XCTAssertEqual(Set(outcomes.map(\.label)).count, 5)
-        XCTAssertTrue(outcomes[0].isConfirmedSuccess)
-        XCTAssertTrue(outcomes.dropFirst().allSatisfy { !$0.isConfirmedSuccess })
+        XCTAssertEqual(failed.code, "VALIDATION_ERROR")
+        XCTAssertEqual(failed.message, "declined")
+        let incomplete = [map(.pending), map(.cancelled), failed]
+        XCTAssertEqual(incomplete.map(\.status), [.pending, .cancelled, .failed])
+        for outcome in incomplete {
+            XCTAssertEqual(outcome.packageKey, "annual")
+            XCTAssertEqual(outcome.productId, "fallback")
+            XCTAssertNil(outcome.transactionId)
+            XCTAssertNil(outcome.activeEntitlementKeys)
+        }
+    }
+
+    func testNetworkErrorUsesBridgeCodeForPurchaseAndRestore() {
+        let error = AppActorError.networkError(URLError(.notConnectedToInternet))
+        let purchase = ScreenCheckoutClient.mapPurchaseError(error, packageKey: "annual", productId: "store_sku")
+        XCTAssertEqual(purchase.code, AppActorBridgeError.CODE_NETWORK)
+        XCTAssertEqual(ScreenCheckoutClient.mapRestoreError(error).code, AppActorBridgeError.CODE_NETWORK)
+    }
+
+    func testRestoreErrorsDistinguishCancellationsFromFailures() {
+        for error in [CancellationError(), StoreKitError.userCancelled] as [Error] {
+            XCTAssertEqual(ScreenCheckoutClient.mapRestoreError(error), .init(status: .cancelled))
+        }
+        let failed = ScreenCheckoutClient.mapRestoreError(AppActorError.validationError("invalid"))
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.code, "VALIDATION_ERROR")
+        XCTAssertEqual(failed.message, "invalid")
+        XCTAssertNil(failed.activeEntitlementKeys)
+        XCTAssertNil(failed.activeEntitlementCount)
+    }
+
+    @MainActor
+    func testPurchaseFailurePreservesProductBeforeAndAfterRevalidation() async throws {
+        let pkg = Self.makePackage(
+            id: "pkg", lookupKey: "annual", price: 10, displayPrice: "$10", currencyCode: "USD"
+        )
+        let terms = AppActorScreenPackageTerms(
+            storeProductId: "live_sku", price: 10, displayPrice: "$10", currencyCode: "USD"
+        )
+        var failFetch = true
+        let client = ScreenCheckoutClient(
+            resolvePackage: { _, _ in pkg },
+            fetchFreshTerms: { package in
+                if failFetch { throw AppActorError.validationError("fetch") }
+                return ScreenFreshCheckoutPayload(package: package, terms: terms)
+            },
+            executePurchase: { _, _ in throw AppActorError.receiptPostFailed("receipt") },
+            restorePurchases: { Self.emptyCustomerInfo() }
+        )
+        let session = try ScreenPresentationSession(flow: Self.makeFlow(), checkoutClient: client)
+        session.recordDisplayedPackageTerms(packageKey: "annual", terms: terms)
+        await session.performPurchase(actionDict: ["package": .string("annual")])
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(
+            status: .failed, packageKey: "annual", productId: "prod_annual",
+            code: "VALIDATION_ERROR", message: "fetch"
+        ))
+        failFetch = false
+        await session.performPurchase(actionDict: ["package": .string("annual")])
+        XCTAssertEqual(session.lastPurchaseOutcome, .init(
+            status: .failed, packageKey: "annual", productId: "live_sku",
+            code: "RECEIPT_POST_FAILED", message: "receipt"
+        ))
+    }
+
+    // MARK: - Production funnel
+
+    private func makeOfflineQueue() -> ScreenTelemetryQueue {
+        ScreenTelemetryQueue(
+            baseURL: URL(string: "https://api.appactor.test")!, apiKey: "pk_b5_test",
+            environment: .production, storageBaseDirectory: tempDir,
+            transport: { _ in throw URLError(.notConnectedToInternet) },
+            autoFlushEnabled: false
+        )
+    }
+
+    @MainActor
+    private func makeFunnelSession(
+        queue: ScreenTelemetryQueue, clock: (@Sendable () -> TimeInterval)? = nil
+    ) async throws -> ScreenPresentationSession {
+        let env = try makePreparedHarness(environment: .production, telemetryQueue: queue, clock: clock)
+        let prepared = try await env.coordinator.presentPlacement(placementKey: "paywall", preferredLocales: ["en"]).get()
+        return try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: [
+                ResolvedScreen(id: "A"), ResolvedScreen(id: "B"), ResolvedScreen(id: "C"),
+                ResolvedScreen(id: "sheet", presentation: .bottomSheet)
+            ]),
+            preparedPresentation: prepared,
+            dismissOnPurchase: false
+        )
+    }
+
+    @MainActor
+    func testFunnelBackRevisitsAndCloseAcrossUTCMidnight() async throws {
+        let queue = makeOfflineQueue()
+        let clock = OSAllocatedUnfairLock<TimeInterval>(initialState: 1_760_000_000)
+        let session = try await makeFunnelSession(queue: queue, clock: { clock.withLock { $0 } })
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        _ = await session.commitFirstVisibleFrame()
+        clock.withLock { $0 += 86_400 }
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("B")])
+        await session.handleNavigationAction(["type": .string("back")])
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("C")])
+        await session.handleNavigationAction(["type": .string("close")])
+        await session.dismiss()
+
+        let events = await queue.queuedEvents()
+        XCTAssertEqual(events.map(\.eventType), [
+            "screen_shown", "step_viewed", "step_completed", "step_viewed",
+            "step_viewed", "step_completed", "step_viewed", "flow_dismissed"
+        ])
+        XCTAssertEqual(events.map(\.stepId), [nil, "A", "A", "B", "A", "A", "C", "C"])
+        guard events.count == 8 else { return }
+        XCTAssertEqual(events[1].visitId, events[2].visitId)
+        XCTAssertEqual(events[4].visitId, events[5].visitId)
+        XCTAssertEqual(Set(events.compactMap(\.visitId)).count, 4)
+        XCTAssertEqual(Set(events.map(\.eventId)).count, events.count)
+        XCTAssertEqual(events.last?.dismissReason, "user_dismissed")
+        XCTAssertNotEqual(events.first?.occurredAt.prefix(10), events.last?.occurredAt.prefix(10))
+        for event in events {
+            XCTAssertEqual(event.presentationId, session.id)
+            XCTAssertEqual(event.screenId, "paywall")
+            XCTAssertEqual(event.presentationDay, String(events[0].occurredAt.prefix(10)))
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any])
+            var keys: Set<String> = [
+                "eventId", "eventType", "environment", "occurredAt", "presentationId", "presentationDay",
+                "screenId", "revisionId", "buildId", "placementId", "campaignId", "variantId", "splitVersion", "appUserId"
+            ]
+            if event.eventType.hasPrefix("step_") {
+                keys.formUnion(["stepId", "visitId"])
+                XCTAssertNotNil(event.visitId.flatMap(UUID.init(uuidString:)))
+            } else if event.eventType == "flow_dismissed" {
+                keys.formUnion(["stepId", "dismissReason"])
+            }
+            XCTAssertEqual(Set(json.keys), keys)
+        }
+        let reloaded = await makeOfflineQueue().queuedEvents()
+        XCTAssertEqual(reloaded, events)
+    }
+
+    @MainActor
+    func testSheetDismissResumesUnderlyingVisitAndHostDismisses() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        await session.handleNavigationAction(["type": .string("openSheet"), "screen": .string("sheet")])
+        await session.handleInteractiveSheetDismiss()
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("C")])
+        await session.dismiss()
+        let events = await queue.queuedEvents()
+        XCTAssertEqual(events.filter { $0.eventType == "step_viewed" }.compactMap(\.stepId), ["A", "sheet", "C"])
+        let completions = events.filter { $0.eventType == "step_completed" }
+        XCTAssertEqual(completions.compactMap(\.stepId), ["A", "A"])
+        XCTAssertEqual(Set(completions.compactMap(\.visitId)).count, 1)
+        XCTAssertEqual(events.last?.dismissReason, "host_dismissed")
+    }
+
+    @MainActor
+    func testSheetBackResumesOriginalVisitWithoutAnotherView() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        await session.handleNavigationAction(["type": .string("openSheet"), "screen": .string("sheet")])
+        await session.handleNavigationAction(["type": .string("back")])
+        XCTAssertEqual(session.activeScreen?.id, "A")
+
+        // Leaving A again exposes the resumed visit ID in step_completed.
+        await session.handleNavigationAction(["type": .string("navigate"), "screen": .string("C")])
+        let events = await queue.queuedEvents()
+        let views = events.filter { $0.eventType == "step_viewed" }
+        XCTAssertEqual(views.compactMap(\.stepId), ["A", "sheet", "C"])
+        let originalVisitId = try XCTUnwrap(views.first?.visitId)
+        let completions = events.filter { $0.eventType == "step_completed" }
+        XCTAssertEqual(completions.compactMap(\.stepId), ["A", "A"])
+        XCTAssertEqual(completions.last?.visitId, originalVisitId)
+    }
+
+    @MainActor
+    func testUnexposedCancellationAndPreviewProduceNoFunnelEvents() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        await session.cancelIfUnexposed()
+        let preview = try ScreenPresentationSession(flow: session.flow, preparedPresentation: nil)
+        preview.setVisible(true)
+        _ = await preview.commitFirstVisibleFrame()
+        await preview.handleNavigationAction(["type": .string("navigate"), "screen": .string("B")])
+        await preview.dismiss()
+        let count = await queue.queuedEventCount()
+        XCTAssertEqual(count, 0)
+    }
+
+    @MainActor
+    func testWrapperDismissAfterEntitledRestore() async throws {
+        let queue = makeOfflineQueue()
+        let session = try await makeFunnelSession(queue: queue)
+        session.checkoutClient = ScreenCheckoutClient(
+            resolvePackage: { _, _ in nil },
+            fetchFreshTerms: { _ in throw CancellationError() },
+            executePurchase: { _, _ in throw CancellationError() },
+            restorePurchases: { Self.emptyCustomerInfo(activeEntitlements: ["pro"]) }
+        )
+        session.setVisible(true)
+        _ = await session.commitFirstVisibleFrame()
+        await session.performRestore()
+        XCTAssertFalse(session.isDismissed)
+        await ScreenPluginPresentationHandle(session: session).dismiss()
+        let events = await queue.queuedEvents()
+        XCTAssertEqual(events.last?.dismissReason, "restored")
     }
 
     // MARK: - 5. Immutable ScreenContext, Preview Stripping & Restore
 
     @MainActor
-    func testTenFieldScreenContextPreservedPreviewStrippedAndRestoreCallsSPI() async throws {
+    func testScreenContextPreservedPreviewStrippedAndRestoreCallsSPI() async throws {
         let pkg = Self.makePackage(
             id: "pkg-1",
             lookupKey: "annual",
@@ -503,8 +893,8 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             currencyCode: "USD"
         )
 
-        // Production context preserves all 10 fields.
-        let prodEnv = try makePreparedHarness(environment: .production)
+        let queue = makeOfflineQueue()
+        let prodEnv = try makePreparedHarness(environment: .production, telemetryQueue: queue)
         guard case .success(let prodPrepared) = await prodEnv.coordinator.presentPlacement(placementKey: "paywall", preferredLocales: ["en"]) else {
             return XCTFail("Expected production prepared presentation")
         }
@@ -519,21 +909,24 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             },
             restorePurchases: {
                 restoreCalls += 1
-                return Self.emptyCustomerInfo(activeEntitlements: ["pro"])
+                return Self.emptyCustomerInfo(activeEntitlements: ["pro", "ads"])
             }
         )
         let prodSession = try ScreenPresentationSession(
-            flow: Self.makeFlow(),
+            flow: Self.makeFlow(screens: [ResolvedScreen(id: "home"), ResolvedScreen(id: "checkout")]),
             preparedPresentation: prodPrepared,
             checkoutClient: prodClient,
             dismissOnPurchase: false
         )
-        prodSession.recordDisplayedPackageTerms(
-            offeringKey: nil,
-            packageKey: "annual",
-            terms: AppActorScreenPackageTerms.from(package: pkg)
-        )
+        prodSession.setVisible(true)
+        _ = await prodSession.commitFirstVisibleFrame()
+        await prodSession.handleNavigationAction(["type": .string("navigate"), "screen": .string("checkout")])
         await prodSession.performPurchase(actionDict: ["type": .string("purchase"), "package": .string("annual")])
+        XCTAssertEqual(prodSession.pendingConfirmedCheckout?.screenContext?.stepId, "checkout")
+        await prodSession.confirmPendingPriceChange()
+        XCTAssertFalse(prodSession.isDismissed)
+        await prodSession.handleNavigationAction(["type": .string("back")])
+        XCTAssertEqual(capturedProdContext?.stepId, "checkout")
 
         XCTAssertEqual(capturedProdContext?.placementId, "paywall")
         XCTAssertEqual(capturedProdContext?.campaignId, "cmp-1")
@@ -566,8 +959,13 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         // Restore calls restorePurchases() cleanly.
         await prodSession.dispatchAction(.object(["type": .string("restore")]), sourceNodeId: "btn-restore")
         XCTAssertEqual(restoreCalls, 1)
-        XCTAssertEqual(prodSession.lastRestoreOutcome, .success(activeEntitlementCount: 1))
-        await prodSession.dismiss()
+        XCTAssertEqual(prodSession.lastRestoreOutcome?.status, .success)
+        XCTAssertEqual(prodSession.lastRestoreOutcome?.activeEntitlementKeys, ["ads", "pro"])
+        XCTAssertEqual(prodSession.lastRestoreOutcome?.activeEntitlementCount, 2)
+        await ScreenPluginPresentationHandle(session: prodSession).dismiss()
+        let events = await queue.queuedEvents()
+        XCTAssertEqual(events.last?.dismissReason, "purchased")
+        XCTAssertEqual(events.last?.stepId, "home")
     }
 
     // MARK: - 6. Checkout & Displayed Terms Regression Tests
@@ -787,9 +1185,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertNil(hiddenSession.selectedPackage)
         await hiddenSession.dispatchAction(.object(["type": .string("purchase")]))
         XCTAssertEqual(purchasedKeys, ["standard"])
-        if case .failed = hiddenSession.lastPurchaseOutcome {} else {
-            XCTFail("Expected failed outcome when no visible eligible package exists, got \(String(describing: hiddenSession.lastPurchaseOutcome))")
-        }
+        XCTAssertEqual(hiddenSession.lastPurchaseOutcome?.status, .failed)
 
         // Case C: Active tab has only hidden package; inactive tab holds visible package -> nil until tab switch.
         let tabsNode = ScreenNode(type: "Tabs", id: "plans", children: [
@@ -1448,7 +1844,11 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         let exposureCounter: ExposureCounter
     }
 
-    private func makePreparedHarness(environment: AppActorScreens.ScreenEnvironment) throws -> Harness {
+    private func makePreparedHarness(
+        environment: AppActorScreens.ScreenEnvironment,
+        telemetryQueue: ScreenTelemetryQueue? = nil,
+        clock: (@Sendable () -> TimeInterval)? = nil
+    ) throws -> Harness {
         let privateKey = Curve25519.Signing.PrivateKey()
         let keyId = ResponseSignatureVerifier.keyId(for: privateKey.publicKey)
         let keyring: [String: Curve25519.Signing.PublicKey] = [keyId: privateKey.publicKey]
@@ -1601,8 +2001,9 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
             configurationProvider: { snapshot },
             storageBaseDirectory: tempDir,
             environment: environment,
-            nowProvider: { now },
+            nowProvider: clock ?? { now },
             monotonicNowProvider: { 100 },
+            telemetryQueue: telemetryQueue,
             onScreenShown: { exposure in
                 Task { await counter.record(exposure) }
             }
@@ -2236,9 +2637,32 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
 
         await session.performRestore()
 
-        XCTAssertEqual(session.lastRestoreOutcome, .success(activeEntitlementCount: 0))
+        XCTAssertEqual(session.lastRestoreOutcome?.status, .success)
+        XCTAssertEqual(session.lastRestoreOutcome?.activeEntitlementKeys, [])
+        XCTAssertEqual(session.lastRestoreOutcome?.activeEntitlementCount, 0)
         XCTAssertEqual(refreshCalls, 1)
         XCTAssertEqual(session.resolvePackageSummary(offering: nil, key: "annual")?.hasIntroOffer, true)
+    }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
     }
 }
 

@@ -221,6 +221,6 @@ final class CoreFoundationsTests: XCTestCase {
     }
 
     func testSDKVersionIs0114() {
-        XCTAssertEqual(AppActor.sdkVersion, "0.1.14")
+        XCTAssertEqual(AppActor.sdkVersion, "0.1.16")
     }
 }
