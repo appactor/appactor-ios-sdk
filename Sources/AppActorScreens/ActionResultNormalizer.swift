@@ -1,24 +1,5 @@
 import Foundation
 
-/// Permissions a screen can request from the host app.
-public enum PermissionKind: String, Codable, Sendable, Equatable, CaseIterable {
-    case notifications
-    case tracking
-    case camera
-    case photos
-    case location
-}
-
-/// Distinct OS permission request outcomes.
-/// `denied` (explicitly refused) and `cancelled` (prompt dismissed/interrupted) remain separate.
-public enum PermissionResultStatus: String, Codable, Sendable, Equatable, CaseIterable {
-    case granted
-    case denied
-    case cancelled
-    case restricted
-    case unavailable
-}
-
 /// Canonical status values for dispatched screen actions.
 public enum ActionResultStatus: String, Codable, Sendable, Equatable, CaseIterable {
     case completed
@@ -30,26 +11,10 @@ public enum ActionResultStatus: String, Codable, Sendable, Equatable, CaseIterab
     case unavailable
 }
 
-public struct NormalizedPermissionResult: Codable, Sendable, Equatable {
-    public let ok: Bool
-    public let kind: String
-    public let permission: PermissionKind?
-    public let status: PermissionResultStatus
-
-    public init(permission: PermissionKind?, status: PermissionResultStatus) {
-        self.ok = status == .granted
-        self.kind = "permission"
-        self.permission = permission
-        self.status = status
-    }
-}
-
 public struct ActionDispatchResult: Sendable, Equatable {
     public let handled: Bool
     public let status: ActionResultStatus
     public let actionType: String?
-    public let ok: Bool?
-    public let permissionResult: NormalizedPermissionResult?
     public let result: JSONValue?
     public let errorDescription: String?
 
@@ -57,16 +22,12 @@ public struct ActionDispatchResult: Sendable, Equatable {
         handled: Bool,
         status: ActionResultStatus,
         actionType: String?,
-        ok: Bool? = nil,
-        permissionResult: NormalizedPermissionResult? = nil,
         result: JSONValue? = nil,
         errorDescription: String? = nil
     ) {
         self.handled = handled
         self.status = status
         self.actionType = actionType
-        self.ok = ok
-        self.permissionResult = permissionResult
         self.result = result
         self.errorDescription = errorDescription
     }
@@ -164,7 +125,6 @@ public enum ActionURLValidator {
 public enum RawActionOutcome: Sendable, Equatable {
     case none
     case status(String)
-    case permission(status: String, permission: String?)
     case payload(status: String?, value: JSONValue?)
 }
 
@@ -184,71 +144,22 @@ public enum ActionResultNormalizer {
         "customAction": "onCustomAction",
         "deepLink": "onDeepLink",
         "haptic": "onHaptic",
-        "requestPermission": "onRequestPermission",
-        "requestReview": "onRequestReview",
         "redeemOfferCode": "onRedeemOfferCode",
         "manageSubscriptions": "onManageSubscriptions"
     ]
 
     public static let supportedActionTypes: Set<String> = Set(actionHandlers.keys)
 
-    /// Normalize a raw host-adapter permission outcome, keeping `denied` and `cancelled` distinct.
-    public static func normalizePermissionResult(
-        rawStatus: String?,
-        rawPermission: String? = nil,
-        fallbackPermission: String? = nil
-    ) -> NormalizedPermissionResult {
-        let status = rawStatus.flatMap(PermissionResultStatus.init(rawValue:)) ?? .unavailable
-        let candidate = rawPermission ?? fallbackPermission
-        let permission = candidate.flatMap(PermissionKind.init(rawValue:))
-        return NormalizedPermissionResult(permission: permission, status: status)
-    }
-
     /// Normalize a raw action outcome into an `ActionDispatchResult`.
     public static func finalizeOutcome(
         actionType: String,
-        actionPermission: String? = nil,
         outcome: RawActionOutcome
     ) -> ActionDispatchResult {
-        if actionType == "requestPermission" {
-            let normalized: NormalizedPermissionResult
-            switch outcome {
-            case .status(let raw):
-                normalized = normalizePermissionResult(rawStatus: raw, fallbackPermission: actionPermission)
-            case .permission(let status, let permission):
-                normalized = normalizePermissionResult(
-                    rawStatus: status,
-                    rawPermission: permission,
-                    fallbackPermission: actionPermission
-                )
-            case .payload(let rawStatus, _):
-                normalized = normalizePermissionResult(rawStatus: rawStatus, fallbackPermission: actionPermission)
-            case .none:
-                normalized = normalizePermissionResult(rawStatus: nil, fallbackPermission: actionPermission)
-            }
-            let status: ActionResultStatus
-            if normalized.status == .granted {
-                status = .completed
-            } else {
-                status = ActionResultStatus(rawValue: normalized.status.rawValue) ?? .unavailable
-            }
-            return ActionDispatchResult(
-                handled: true,
-                status: status,
-                actionType: actionType,
-                ok: normalized.ok,
-                permissionResult: normalized
-            )
-        }
-
         switch outcome {
         case .none:
             return ActionDispatchResult(handled: true, status: .completed, actionType: actionType)
         case .status(let raw):
             let status = parseDispatchStatus(raw) ?? .completed
-            return ActionDispatchResult(handled: true, status: status, actionType: actionType)
-        case .permission(let rawStatus, _):
-            let status = parseDispatchStatus(rawStatus) ?? .completed
             return ActionDispatchResult(handled: true, status: status, actionType: actionType)
         case .payload(let rawStatus, let value):
             let status = rawStatus.flatMap(parseDispatchStatus) ?? .completed
@@ -284,11 +195,7 @@ public enum ActionResultNormalizer {
 
         do {
             let outcome = try handler(action)
-            return finalizeOutcome(
-                actionType: actionType,
-                actionPermission: action["permission"]?.stringValue,
-                outcome: outcome
-            )
+            return finalizeOutcome(actionType: actionType, outcome: outcome)
         } catch {
             return ActionDispatchResult(
                 handled: true,

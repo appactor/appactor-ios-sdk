@@ -403,34 +403,6 @@ public struct ResolvedAutoNavigate: Codable, Sendable, Equatable {
     }
 }
 
-/// Typed `onAppear` descriptor on a resolved Screen.
-public struct ResolvedScreenOnAppear: Codable, Sendable, Equatable {
-    public let action: [String: JSONValue]
-    public let delayMs: Double
-
-    public init(action: [String: JSONValue], delayMs: Double = 0) {
-        self.action = action
-        self.delayMs = (delayMs.isFinite && delayMs >= 0) ? delayMs : 0
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case action
-        case delayMs
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.action = try container.decodeIfPresent([String: JSONValue].self, forKey: .action) ?? [:]
-        if let rawDelay = try container.decodeIfPresent(Double.self, forKey: .delayMs),
-           rawDelay.isFinite,
-           rawDelay >= 0 {
-            self.delayMs = rawDelay
-        } else {
-            self.delayMs = 0
-        }
-    }
-}
-
 /// Lossless resolved Screen model within a `ResolvedFlow`.
 public struct ResolvedScreen: Sendable, Equatable {
     public let type: String
@@ -443,7 +415,6 @@ public struct ResolvedScreen: Sendable, Equatable {
     public let body: ScreenBodySection?
     public let footer: ScreenFooterSection?
     public let autoNavigate: ResolvedAutoNavigate?
-    public let onAppear: ResolvedScreenOnAppear?
     public let additionalFields: [String: JSONValue]
 
     public init(
@@ -457,7 +428,6 @@ public struct ResolvedScreen: Sendable, Equatable {
         body: ScreenBodySection? = nil,
         footer: ScreenFooterSection? = nil,
         autoNavigate: ResolvedAutoNavigate? = nil,
-        onAppear: ResolvedScreenOnAppear? = nil,
         additionalFields: [String: JSONValue] = [:]
     ) {
         self.type = type
@@ -470,7 +440,6 @@ public struct ResolvedScreen: Sendable, Equatable {
         self.body = body
         self.footer = footer
         self.autoNavigate = autoNavigate
-        self.onAppear = onAppear
         self.additionalFields = additionalFields
     }
 
@@ -495,7 +464,7 @@ public struct ResolvedScreen: Sendable, Equatable {
 extension ResolvedScreen: Codable {
     private static let knownKeys: Set<String> = [
         "type", "id", "presentation", "defaultPackage", "statusBarStyle",
-        "gates", "header", "body", "footer", "autoNavigate", "onAppear"
+        "gates", "header", "body", "footer", "autoNavigate"
     ]
 
     public init(from decoder: Decoder) throws {
@@ -543,11 +512,6 @@ extension ResolvedScreen: Codable {
         } else {
             self.autoNavigate = nil
         }
-        if let onAppearVal = raw["onAppear"], onAppearVal != .null {
-            self.onAppear = try jsonDecoder.decode(ResolvedScreenOnAppear.self, from: jsonEncoder.encode(onAppearVal))
-        } else {
-            self.onAppear = nil
-        }
 
         var extra: [String: JSONValue] = [:]
         for (key, value) in raw where !Self.knownKeys.contains(key) {
@@ -577,9 +541,6 @@ extension ResolvedScreen: Codable {
         }
         if let autoNavigate {
             dict["autoNavigate"] = try jsonDecoder.decode(JSONValue.self, from: jsonEncoder.encode(autoNavigate))
-        }
-        if let onAppear {
-            dict["onAppear"] = try jsonDecoder.decode(JSONValue.self, from: jsonEncoder.encode(onAppear))
         }
         var container = encoder.singleValueContainer()
         try container.encode(dict)

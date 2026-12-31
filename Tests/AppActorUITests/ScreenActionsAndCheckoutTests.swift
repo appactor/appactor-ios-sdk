@@ -21,7 +21,7 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         }
     }
 
-    // MARK: - 1. Custom Action 15s Timeout, Correlation & Permission/OAuth Outside Cap
+    // MARK: - 1. Custom Actions, Post-Action Navigation & OAuth
 
     @MainActor
     func testCustomActionTimeoutLateSuppressionAndCorrelation() async throws {
@@ -142,6 +142,123 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
                 status: .completed
             )
         ))
+    }
+
+    @MainActor
+    func testCustomActionPostActionNavigationGuards() async throws {
+        let screens = [
+            ResolvedScreen(id: "start", presentation: .fullscreen),
+            ResolvedScreen(id: "next", presentation: .fullscreen)
+        ]
+
+        // customAction alias navigates after handler completes.
+        let customRegistry = ScreenActionRegistry()
+        customRegistry.registerScreenAction(name: "sync") { _ in .completed(value: "ok") }
+        let customSession = try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: screens),
+            actionRegistry: customRegistry
+        )
+        await customSession.dispatchAction(.object([
+            "type": .string("onAction"),
+            "name": .string("sync"),
+            "screen": .string("next")
+        ]), sourceNodeId: "custom-btn")
+        XCTAssertEqual(customSession.navigationState.stack, ["start", "next"])
+
+        // customAction does NOT navigate if dismissed while pending.
+        let dismissGate = AsyncGate()
+        let dismissRegistry = ScreenActionRegistry()
+        dismissRegistry.registerScreenAction(name: "waitDismiss") { _ in
+            await dismissGate.wait()
+            return .completed()
+        }
+        let dismissSession = try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: screens),
+            actionRegistry: dismissRegistry
+        )
+        let customTask = Task { @MainActor in
+            await dismissSession.dispatchAction(.object([
+                "type": .string("customAction"),
+                "name": .string("waitDismiss"),
+                "screen": .string("next")
+            ]), sourceNodeId: "wait-btn")
+        }
+        await Task.yield()
+        await dismissSession.dismiss()
+        await dismissGate.open()
+        await customTask.value
+        XCTAssertTrue(dismissSession.isDismissed)
+        XCTAssertEqual(dismissSession.navigationState.stack, ["start"])
+
+        // Unhandled customAction waits for fallbackHandler before navigating.
+        let fallbackGate = AsyncGate()
+        var fallbackFinished = false
+        let fallbackSession = try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: screens),
+            fallbackActionHandler: { _ in
+                await fallbackGate.wait()
+                fallbackFinished = true
+            }
+        )
+        let fallbackTask = Task { @MainActor in
+            await fallbackSession.dispatchAction(.object([
+                "type": .string("action"),
+                "name": .string("unregistered"),
+                "screen": .string("next")
+            ]), sourceNodeId: "fb-btn")
+        }
+        await Task.yield()
+        XCTAssertFalse(fallbackFinished)
+        XCTAssertEqual(fallbackSession.activeScreen?.id, "start")
+        await fallbackGate.open()
+        await fallbackTask.value
+        XCTAssertTrue(fallbackFinished)
+        XCTAssertEqual(fallbackSession.activeScreen?.id, "next")
+    }
+
+    @MainActor
+    func testPostActionNavigationIgnoresUnsatisfiedScreenGates() async throws {
+        let gatedScreen = ResolvedScreen(
+            id: "gated",
+            presentation: .fullscreen,
+            gates: [
+                .object([
+                    "kind": .string("choice"),
+                    "name": .string("goal"),
+                    "values": .array([.string("a"), .string("b")]),
+                    "default": .array([]),
+                    "minAnswers": .int(1),
+                    "label": .string("Goal")
+                ])
+            ]
+        )
+        let screens = [
+            gatedScreen,
+            ResolvedScreen(id: "next", presentation: .fullscreen)
+        ]
+
+        // Direct navigate remains blocked by the unsatisfied required gate.
+        let directNavSession = try ScreenPresentationSession(flow: Self.makeFlow(screens: screens))
+        await directNavSession.dispatchAction(.object([
+            "type": .string("navigate"),
+            "screen": .string("next")
+        ]))
+        XCTAssertEqual(directNavSession.activeScreen?.id, "gated")
+        XCTAssertFalse(directNavSession.validationErrors.isEmpty)
+
+        let customRegistry = ScreenActionRegistry()
+        customRegistry.registerScreenAction(name: "sync") { _ in .completed() }
+        let customSession = try ScreenPresentationSession(
+            flow: Self.makeFlow(screens: screens),
+            actionRegistry: customRegistry
+        )
+        await customSession.dispatchAction(.object([
+            "type": .string("customAction"),
+            "name": .string("sync"),
+            "screen": .string("next")
+        ]))
+        XCTAssertEqual(customSession.activeScreen?.id, "next")
+        XCTAssertTrue(customSession.validationErrors.isEmpty)
     }
 
     @MainActor
@@ -2239,6 +2356,27 @@ final class ScreenActionsAndCheckoutTests: XCTestCase {
         XCTAssertEqual(session.lastRestoreOutcome, .success(activeEntitlementCount: 0))
         XCTAssertEqual(refreshCalls, 1)
         XCTAssertEqual(session.resolvePackageSummary(offering: nil, key: "annual")?.hasIntroOffer, true)
+    }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
     }
 }
 

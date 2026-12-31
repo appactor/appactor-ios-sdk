@@ -483,7 +483,7 @@ final class RuntimeParityTests: XCTestCase {
         XCTAssertEqual(target, .screen("sleep_quick_plan"))
     }
 
-    func testActionResultNormalizerURLValidationAndPermissionDistinction() {
+    func testActionResultNormalizerURLValidation() {
         XCTAssertTrue(ActionURLValidator.isHttpsUrl("https://appactor.io/terms"))
         XCTAssertFalse(ActionURLValidator.isHttpsUrl("http://appactor.io/terms"))
         XCTAssertFalse(ActionURLValidator.isHttpsUrl("javascript:alert(1)"))
@@ -544,21 +544,17 @@ final class RuntimeParityTests: XCTestCase {
         )
         XCTAssertTrue(allowedDeepLink.handled)
         XCTAssertEqual(allowedDeepLink.status, .completed)
+    }
 
-        let denied = ActionResultNormalizer.dispatchAction(
-            ["type": .string("requestPermission"), "permission": .string("notifications")],
-            handlers: ["onRequestPermission": { _ in .status("denied") }]
-        )
-        let cancelled = ActionResultNormalizer.dispatchAction(
-            ["type": .string("requestPermission"), "permission": .string("notifications")],
-            handlers: ["onRequestPermission": { _ in .status("cancelled") }]
-        )
-        XCTAssertEqual(denied.status, .denied)
-        XCTAssertEqual(denied.ok, false)
-        XCTAssertEqual(denied.permissionResult?.status, .denied)
-        XCTAssertEqual(cancelled.status, .cancelled)
-        XCTAssertEqual(cancelled.ok, false)
-        XCTAssertEqual(cancelled.permissionResult?.status, .cancelled)
+    func testCustomActionKeepsDeniedAndCancelledDistinct() {
+        for status in [ActionResultStatus.denied, .cancelled] {
+            let result = ActionResultNormalizer.dispatchAction(
+                ["type": .string("customAction"), "name": .string("sync")],
+                handlers: ["onCustomAction": { _ in .status(status.rawValue) }]
+            )
+            XCTAssertTrue(result.handled)
+            XCTAssertEqual(result.status, status)
+        }
     }
 
     func testFlowStateStoreInMemoryRedactionAndTemplates() throws {

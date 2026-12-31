@@ -76,20 +76,6 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     var onDismissed: (@MainActor () -> Void)?
     /// Optional async hook awaiting UIKit presenter dismissal before emitting `.dismissed`.
     var dismissPresenter: (@MainActor () async -> Void)?
-    /// Optional injectable hook used by `requestReview` actions.
-    var reviewRequester: (@MainActor () async -> Void)?
-    /// Optional injectable millisecond sleep hook used by screen `onAppear` delays.
-    var onAppearSleepMs: AutoNavigateController.SleepMs = { ms in
-        try await Task.sleep(nanoseconds: ms * 1_000_000)
-    }
-    private(set) var firedOnAppearScreenIds: Set<String> = []
-    var onAppearTask: Task<Void, Never>? {
-        didSet {
-            let task = onAppearTask
-            onAppearTaskLock.withLock { $0 = task }
-        }
-    }
-    var onAppearTaskScreenId: String?
 
     struct PendingCustomAction {
         let presentationId: String
@@ -122,7 +108,6 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     private var activeDismissTask: Task<Void, Never>?
     private let didInitiateTerminalCleanup = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let didCommitImpression = OSAllocatedUnfairLock<Bool>(initialState: false)
-    private let onAppearTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     var focusRequestNonce: UInt64 = 0
     let entitlementKeysProvider: @Sendable () -> Set<String>
     let remoteConfigProvider: @Sendable () -> [String: JSONValue]?
@@ -260,11 +245,6 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     }
 
     deinit {
-        let pendingOnAppear = onAppearTaskLock.withLock { task -> Task<Void, Never>? in
-            defer { task = nil }
-            return task
-        }
-        pendingOnAppear?.cancel()
         let shouldFinalize = didInitiateTerminalCleanup.withLock { !$0 }
         guard shouldFinalize, let prepared = preparedPresentation else { return }
         let committed = didCommitImpression.withLock { $0 }
@@ -513,7 +493,6 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
         terminalCleanup?()
         advanceScreenGeneration()
         autoNavigateController.cancel()
-        cancelOnAppearTask()
         cancelPendingOfferingsLoad()
         cancelPendingCustomActions()
         cancelPendingPriceChange()
@@ -540,10 +519,6 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
 
     // MARK: - Event Emission & Private Helpers
 
-    func markOnAppearFired(for screenId: String) {
-        firedOnAppearScreenIds.insert(screenId)
-    }
-
     func emitEvent(_ event: ScreenEvent) {
         onEvent?(event)
         globalEventHandler?(placementKey, event)
@@ -558,7 +533,6 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     private func handleBecameEligibleIfNeeded() {
         guard canCommitVisibleImpression else { return }
         startAutoNavigateIfNeeded(for: activeScreen)
-        startOnAppearIfNeeded(for: activeScreen)
         Task { @MainActor [weak self] in
             _ = await self?.commitFirstVisibleFrame()
         }
