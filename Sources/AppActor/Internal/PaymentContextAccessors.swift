@@ -18,6 +18,8 @@ extension AppActor {
             paymentContext.lifecycle = newValue
             AppActorPaymentContext._lifecycle = newValue
             if newValue != .configured {
+                finishLaunchCustomer(.failure(AppActorError.notConfigured))
+                paymentContext.queuedLaunchReceipt = nil
                 Self.clearCachedScreensConfigurationSnapshot()
                 paymentContext.identityGate.invalidate()
                 paymentContext.identityGate = IdentityTransitionGate()

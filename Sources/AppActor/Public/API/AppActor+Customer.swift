@@ -10,7 +10,8 @@ extension AppActor {
 
     /// Fetches the current customer's entitlement and subscription info from the server.
     ///
-    /// Always makes a network request. Uses conditional requests (`If-None-Match` / `ETag`)
+    /// Shares an anonymous first launch's customer request while it is pending.
+    /// Otherwise makes a network request. Uses conditional requests (`If-None-Match` / `ETag`)
     /// to minimize data transfer when info hasn't changed (server returns 304).
     /// Concurrent calls are coalesced into a single network request.
     ///
@@ -22,7 +23,35 @@ extension AppActor {
     /// - Throws: `AppActorError` on network, decode, or server failures.
     @discardableResult
     public func getCustomerInfo() async throws -> AppActorCustomerInfo {
-        try await getCustomerInfo(launch: nil)
+        guard let user = paymentContext.launchCustomerUserID, paymentStorage?.currentAppUserId == user,
+              paymentContext.identityTokenProvider == nil,
+              !paymentContext.identityGate.busy else {
+            return try await getCustomerInfo(launch: nil)
+        }
+        try Task.checkCancellation()
+        let session = sessionGeneration
+        let identity = paymentContext.identityGeneration
+        let id = UUID()
+        let info: AppActorCustomerInfo = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { paymentContext.launchCustomerWaiters[id] = $0 }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.paymentContext.launchCustomerWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+            }
+        }
+        try Task.checkCancellation()
+        guard isSessionCurrent(session), identity == paymentContext.identityGeneration,
+              !paymentContext.identityGate.busy, paymentStorage?.currentAppUserId == user,
+              info.appUserId == user else { throw AppActorError.stateChangedDuringOperation }
+        return customerInfo.appUserId == user ? customerInfo : info
+    }
+
+    /// Settle at the customer step, without waiting for offerings or the rest of bootstrap.
+    func finishLaunchCustomer(_ result: Result<AppActorCustomerInfo, Error>) {
+        paymentContext.launchCustomerUserID = nil
+        let waiters = paymentContext.launchCustomerWaiters.values
+        paymentContext.launchCustomerWaiters.removeAll()
+        for waiter in waiters { waiter.resume(with: result) }
     }
 
     func getCustomerInfo(

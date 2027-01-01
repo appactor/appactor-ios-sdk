@@ -59,8 +59,7 @@ extension AppActor {
     @discardableResult
     func collectSystemProfileContext(
         targetAppUserId: String? = nil,
-        stageForIdentify: Bool = false,
-        forceRefresh: Bool = false
+        stageForIdentify: Bool = false
     ) async throws -> AppActorLaunchProfile? {
         let session = sessionGeneration
         let identity = paymentContext.identityGeneration
@@ -121,7 +120,7 @@ extension AppActor {
         try validateAttributes(attributes, allowReserved: true)
 
         let fingerprint = Self.profileContextFingerprint(attributes)
-        if !forceRefresh, paymentStorage?.automaticProfileContextFingerprint(appUserId: effectiveAppUserId) == fingerprint {
+        if paymentStorage?.automaticProfileContextFingerprint(appUserId: effectiveAppUserId) == fingerprint {
             return nil
         }
 
@@ -139,7 +138,7 @@ extension AppActor {
                       self.paymentContext.identityGeneration == identity,
                       self.paymentStorage?.currentAppUserId == effectiveAppUserId else { return }
                 self.customerAttributesManager.acknowledgeLaunchProfile(request)
-                self.paymentContext.queuedLaunchReceiptOwner = effectiveAppUserId
+                self.paymentContext.queuedLaunchReceipt = (effectiveAppUserId, Set(request.profile.keys))
             }
         }
         try await flushIfConfigured(appUserId: effectiveAppUserId)

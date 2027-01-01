@@ -17,6 +17,14 @@ private final class LaunchPreparation {
 
 extension AppActor {
 
+    var launchIdentifyUserID: String? {
+        guard let user = paymentStorage?.currentAppUserId,
+              paymentClient?.supportsLaunchIdentify == true,
+              paymentContext.identityTokenProvider == nil,
+              integrationContextManager?.freshlyMintedAnonymousBox.get() == user else { return nil }
+        return user
+    }
+
     /// Runs one-time, idempotent launch preparation for `session`.
     ///
     /// Executed once during `configureAndStart()` (and skipped as a no-op when
@@ -71,9 +79,7 @@ extension AppActor {
         // refresh: if the payload isn't ready after the receipt drain, use GET + queued PATCH.
         let preparation = LaunchPreparation()
         if let user = paymentStorage?.currentAppUserId {
-            if paymentClient?.supportsLaunchIdentify == true,
-               paymentContext.identityTokenProvider == nil,
-               integrationContextManager?.freshlyMintedAnonymousBox.get() == user {
+            if launchIdentifyUserID == user {
                 preparation.stagedUserID = user
                 profileContextSyncTask?.cancel()
                 profileContextSyncTask = Task { [weak self] in
@@ -208,7 +214,8 @@ extension AppActor {
                     return // a logOut or reset() is deleting this user's cache
                 } catch {}
             }
-            _ = try? await getCustomerInfo()
+            // The receipt drain precedes the launch fetch. Never wait on that fetch here.
+            _ = try? await getCustomerInfo(launch: nil)
             return
         }
         await commitReceiptCustomerInfo(info, appUserId: currentAppUserId, session: session)
@@ -536,13 +543,14 @@ extension AppActor {
                     if userID == preparation.stagedUserID { preparation.deferredUserID = userID }
                 }
             }
+            if isSessionCurrent(session) { finishLaunchCustomer(.success(info)) }
             if verboseBootstrap {
                 let activeKeys = info.activeEntitlementKeys
                 Log.sdk.verbose("Bootstrap sync+refresh OK — active entitlements: \(activeKeys.isEmpty ? "none" : activeKeys.joined(separator: ", "))")
             }
-        } catch is CancellationError {
-            return 0
         } catch {
+            if isSessionCurrent(session) { finishLaunchCustomer(.failure(error)) }
+            if error is CancellationError { return 0 }
             Log.sdk.warn("Bootstrap customer refresh failed: \(error.localizedDescription)")
         }
         let apiMs = logStep("drainReceiptQueueAndRefreshCustomer")

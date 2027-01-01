@@ -282,7 +282,6 @@ extension AppActor {
         paymentContext.startupTask?.cancel()
         stalenessTimerTask?.cancel()
         offeringsPrefetchTask?.cancel()
-        paymentContext.queuedLaunchReceiptOwner = nil
         profileContextSyncTask?.cancel()
         customerAttributesManager.cancelInFlight()
         await asaManager?.invalidate()
@@ -464,7 +463,8 @@ extension AppActor {
         }
 
         func advance() {
-            sdk.paymentContext.queuedLaunchReceiptOwner = nil
+            sdk.finishLaunchCustomer(.failure(AppActorError.stateChangedDuringOperation))
+            sdk.paymentContext.queuedLaunchReceipt = nil
             sdk.paymentContext.identityGeneration &+= 1
             identity = sdk.paymentContext.identityGeneration
         }

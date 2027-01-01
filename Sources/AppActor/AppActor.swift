@@ -319,7 +319,9 @@ final class AppActorPaymentContext {
     var stalenessTimerTask: Task<Void, Never>?
     var offeringsPrefetchTask: Task<Void, Never>?
     var profileContextSyncTask: Task<Void, Never>?
-    var queuedLaunchReceiptOwner: String?
+    var queuedLaunchReceipt: (userID: String, keys: Set<String>)?
+    var launchCustomerUserID: String?
+    var launchCustomerWaiters: [UUID: CheckedContinuation<AppActorCustomerInfo, Error>] = [:]
     var paymentProcessor: AppActorPaymentProcessor?
     var paymentQueueStore: (any AppActorPaymentQueueStoreProtocol)?
     var transactionWatcher: AppActorTransactionWatcher?

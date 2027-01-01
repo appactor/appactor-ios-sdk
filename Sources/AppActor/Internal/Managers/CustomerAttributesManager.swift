@@ -406,6 +406,22 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
+    /// Read and requeue in one lock. A newer value or an unset always wins over the launch snapshot.
+    func requeueLaunchFields(appUserId: String, keys: Set<String>) throws {
+        try mutateState { state, known in
+            var bucket = state.buckets[appUserId] ?? PendingBucket()
+            let fields = Self.mergeAttributes(known: known.users[appUserId], pending: bucket)
+                .filter { keys.contains($0.key) }
+            guard !fields.isEmpty else { return false }
+            bucket.queue(attributes: fields, unsetKeys: [])
+            try enforceCaps(bucket)
+            bucket.updatedAt = Date()
+            state.update(bucket, for: appUserId)
+            trimQueuedUsers(&state, preserving: appUserId)
+            return false // Only the pending queue changed.
+        }
+    }
+
     func acknowledgeLaunchProfile(_ request: AppActorLaunchRequest) {
         // removeFlushedAttributes matches both key and value, preserving concurrently queued edits.
         let epoch = lock.withLock { generation }

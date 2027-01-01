@@ -83,15 +83,7 @@ extension AppActor {
         _ = shared.paymentContext.installIdStore?.installId
         let configureMs = shared.ms(since: configureEntryStart)
         shared.paymentContext.startupConfigureMs = configureMs
-        shared.paymentContext.startupTask = Task { @MainActor [weak sdk = shared] in
-            guard let sdk else { return }
-            guard !Task.isCancelled, sdk.isSessionCurrent(session) else {
-                await sdk.revertLifecycleIfCancelled(session: session)
-                if sdk.sessionGeneration == session { sdk.settleStartup() }
-                return
-            }
-            await sdk.runStartupSequence()
-        }
+        shared.scheduleStartup(session: session)
         Log.sdk.debug("✅ configure() returned synchronously: \(configureMs) ms")
     }
 
@@ -188,11 +180,22 @@ extension AppActor {
 
         let configureMs = ms(since: entryStart)
         paymentContext.startupConfigureMs = configureMs
+        scheduleStartup(session: session)
+        Log.sdk.debug("✅ configure() returned: \(configureMs) ms")
+    }
+
+    func scheduleStartup(session: UInt64) {
+        // Reserve the first fetch before either configure overload returns to its caller.
+        paymentContext.launchCustomerUserID = launchIdentifyUserID
         paymentContext.startupTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            guard !Task.isCancelled, self.isSessionCurrent(session) else {
+                await self.revertLifecycleIfCancelled(session: session)
+                if self.sessionGeneration == session { self.settleStartup() }
+                return
+            }
             await self.runStartupSequence()
         }
-        Log.sdk.debug("✅ configure() returned: \(configureMs) ms")
     }
 
     /// Returns `true` if configuration succeeded, `false` if guards rejected it.

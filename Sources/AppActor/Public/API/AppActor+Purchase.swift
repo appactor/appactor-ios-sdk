@@ -30,15 +30,18 @@ extension AppActor {
         // A task group would wait for an uncooperative network call even after cancellation.
         // End only this wait on timeout. Shared attribution and flush tasks can still finish.
         let (completion, signal) = AsyncStream<Void>.makeStream()
-        // Queue admission is not a PG commit. On the first purchase by this install,
-        // refresh current fields through PATCH under the existing receipt deadline.
-        let confirmLaunch = paymentContext.queuedLaunchReceiptOwner == appUserId &&
-            paymentStorage?.currentAppUserId == appUserId
-        if confirmLaunch { paymentContext.queuedLaunchReceiptOwner = nil }
-        let work = Task {
-            if confirmLaunch, paymentStorage?.currentAppUserId == appUserId {
-                _ = try? await collectSystemProfileContext(targetAppUserId: appUserId, forceRefresh: true)
+        // Queue admission is not a PG commit. Use already collected fields before the first
+        // receipt, without a second StoreKit lookup. A failed enqueue remains eligible for retry.
+        if let launch = paymentContext.queuedLaunchReceipt, launch.userID == appUserId,
+           paymentStorage?.currentAppUserId == appUserId {
+            do {
+                try manager.requeueLaunchFields(appUserId: appUserId, keys: launch.keys)
+                paymentContext.queuedLaunchReceipt = nil
+            } catch {
+                Log.customer.warn("Could not queue launch profile before receipt, will retry")
             }
+        }
+        let work = Task {
             try? await manager.flush(appUserId: appUserId)
             await profile?.value
             await asa?.value
