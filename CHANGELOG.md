@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.20
+
+- Send the device profile and fetch customer info in one signed request on eligible anonymous first launches. Concurrent customer reads share the startup request.
+- Keep unconfirmed profile changes queued for retry and reuse the latest device information before the first receipt.
+
 ## 0.1.19
 
 - Cross-dissolve between iOS flow screens for 0.5 seconds on replace and reset. Push and back use native navigation transitions.
