@@ -30,7 +30,15 @@ extension AppActor {
         // A task group would wait for an uncooperative network call even after cancellation.
         // End only this wait on timeout. Shared attribution and flush tasks can still finish.
         let (completion, signal) = AsyncStream<Void>.makeStream()
+        // Queue admission is not a PG commit. On the first purchase by this install,
+        // refresh current fields through PATCH under the existing receipt deadline.
+        let confirmLaunch = paymentContext.queuedLaunchReceiptOwner == appUserId &&
+            paymentStorage?.currentAppUserId == appUserId
+        if confirmLaunch { paymentContext.queuedLaunchReceiptOwner = nil }
         let work = Task {
+            if confirmLaunch, paymentStorage?.currentAppUserId == appUserId {
+                _ = try? await collectSystemProfileContext(targetAppUserId: appUserId, forceRefresh: true)
+            }
             try? await manager.flush(appUserId: appUserId)
             await profile?.value
             await asa?.value

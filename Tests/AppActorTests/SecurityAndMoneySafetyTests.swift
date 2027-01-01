@@ -36,6 +36,33 @@ final class SecurityAndMoneySafetyTests: XCTestCase {
         super.tearDown()
     }
 
+    func testUnsignedIdentifyCannotAcknowledgeQueuedProfile() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SecurityTestHTTPStubProtocol.self]
+        let client = AppActorPaymentClient(baseURL: URL(string: "https://example.test")!,
+                                           apiKey: "pk_test_launch", session: URLSession(configuration: config))
+        let posted = expectation(description: "signed anonymous identify")
+        SecurityTestHTTPStubProtocol.lock.withLock {
+            SecurityTestHTTPStubProtocol.responder = { request in
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(request.url?.path, "/v1/payment/identify")
+                XCTAssertNotNil(request.value(forHTTPHeaderField: "X-AppActor-Nonce"))
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-AppActor-Signature-Binding"), "request")
+                posted.fulfill()
+                let body = Data(#"{"appUserId":"user","profileQueued":true,"customer":{"entitlements":{}}}"#.utf8)
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+        }
+        let request = AppActorLaunchRequest(appUserId: "user", profile: ["$platform": .string("ios")])
+        let data = try JSONEncoder().encode(request)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["appUserId", "profile"])
+        XCTAssertEqual(object["profile"] as? [String: String], ["$platform": "ios"])
+        let result = try await client.identifyLaunch(request)
+        XCTAssertNil(result)
+        await fulfillment(of: [posted], timeout: 2)
+    }
+
     // MARK: - 1. Dynamic Entitlement Expiration & Clock Calibration
 
     func testDynamicEntitlementExpirationEvaluatedAgainstCalibratedClock() {

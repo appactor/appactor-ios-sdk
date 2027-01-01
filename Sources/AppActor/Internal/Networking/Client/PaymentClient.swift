@@ -5,6 +5,8 @@ import os
 
 /// Abstraction for payment HTTP calls. Enables testing with mocks.
 protocol AppActorPaymentClientProtocol: Sendable {
+    var supportsLaunchIdentify: Bool { get }
+    func identifyLaunch(_ request: AppActorLaunchRequest) async throws -> AppActorLaunchResponse?
     func login(_ request: AppActorLoginRequest) async throws -> AppActorLoginResult
     func login(_ request: AppActorLoginRequest, prefetchedIdentityToken: String?) async throws -> AppActorLoginResult
     func getOfferings(eTag: String?) async throws -> AppActorOfferingsFetchResult
@@ -31,6 +33,8 @@ protocol AppActorPaymentClientProtocol: Sendable {
 }
 
 extension AppActorPaymentClientProtocol {
+    var supportsLaunchIdentify: Bool { false }
+    func identifyLaunch(_ request: AppActorLaunchRequest) async throws -> AppActorLaunchResponse? { nil }
     func login(_ request: AppActorLoginRequest, prefetchedIdentityToken: String?) async throws -> AppActorLoginResult {
         try await login(request)
     }

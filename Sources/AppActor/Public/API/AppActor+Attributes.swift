@@ -7,6 +7,12 @@ import UIKit
 
 // MARK: - Customer Attributes Public API
 
+struct AppActorLaunchProfile: Sendable {
+    let request: AppActorLaunchRequest
+    let identity: UInt64
+    let acknowledge: @MainActor @Sendable () -> Void
+}
+
 extension AppActor {
     public func setAttributes(_ attributes: [String: AppActorAttributeValue]) async throws {
         try validateAttributes(attributes, allowReserved: false)
@@ -50,9 +56,12 @@ extension AppActor {
         try await collectSystemProfileContext(targetAppUserId: appUserId)
     }
 
-    private func collectSystemProfileContext(
-        targetAppUserId: String? = nil
-    ) async throws {
+    @discardableResult
+    func collectSystemProfileContext(
+        targetAppUserId: String? = nil,
+        stageForIdentify: Bool = false,
+        forceRefresh: Bool = false
+    ) async throws -> AppActorLaunchProfile? {
         let session = sessionGeneration
         let identity = paymentContext.identityGeneration
         let effectiveAppUserId = try targetAppUserId ?? attributesAppUserId()
@@ -60,7 +69,7 @@ extension AppActor {
             isSessionCurrent(session) && paymentContext.identityGeneration == identity &&
                 paymentStorage?.currentAppUserId == effectiveAppUserId
         }
-        guard isCurrent() else { return }
+        guard isCurrent() else { return nil }
         var attributes: [String: AppActorAttributeValue] = [:]
 
         attributes[AppActorAttributeKey.sdkVersion] = .string(AppActorSDK.version)
@@ -103,34 +112,60 @@ extension AppActor {
             attributes[AppActorAttributeKey.storefrontCountry] = .string(storefrontCountry)
         }
         try Task.checkCancellation()
-        guard isCurrent() else { return }
+        guard isCurrent() else { return nil }
 
         guard !attributes.isEmpty else {
             Log.customer.debug("No supported profile context values found on this platform")
-            return
+            return nil
         }
         try validateAttributes(attributes, allowReserved: true)
 
         let fingerprint = Self.profileContextFingerprint(attributes)
-        if paymentStorage?.automaticProfileContextFingerprint(appUserId: effectiveAppUserId) == fingerprint {
-            return
+        if !forceRefresh, paymentStorage?.automaticProfileContextFingerprint(appUserId: effectiveAppUserId) == fingerprint {
+            return nil
         }
 
-        guard isCurrent() else { return }
+        guard isCurrent() else { return nil }
         try customerAttributesManager.enqueueAttributes(
             appUserId: effectiveAppUserId,
             attributes: attributes
         )
+        if stageForIdentify {
+            // Enqueue first. A crash, old API, ignored profile or failed verification must leave
+            // the original per-user PATCH available for the normal post-bootstrap drain.
+            let request = AppActorLaunchRequest(appUserId: effectiveAppUserId, profile: attributes)
+            return AppActorLaunchProfile(request: request, identity: identity) { [weak self] in
+                guard let self, !Task.isCancelled, self.isSessionCurrent(session),
+                      self.paymentContext.identityGeneration == identity,
+                      self.paymentStorage?.currentAppUserId == effectiveAppUserId else { return }
+                self.customerAttributesManager.acknowledgeLaunchProfile(request)
+                self.paymentContext.queuedLaunchReceiptOwner = effectiveAppUserId
+            }
+        }
         try await flushIfConfigured(appUserId: effectiveAppUserId)
 
         // Persist the fingerprint only once the bucket is actually delivered (queue drained),
         // not merely "flush didn't throw" — `flush` swallows transient errors and leaves the
         // bucket queued, so a transient failure must re-send on the next launch.
         try Task.checkCancellation()
-        guard isCurrent() else { return }
+        guard isCurrent() else { return nil }
         if customerAttributesManager.pendingBucket(appUserId: effectiveAppUserId)?.isEmpty ?? true {
             paymentStorage?.setAutomaticProfileContextFingerprint(fingerprint, appUserId: effectiveAppUserId)
         }
+        return nil
+    }
+
+    /// Also remember successful PATCH delivery after a missing/negative identify acknowledgement.
+    /// A rejected field or a newer edit must not be marked as delivered by the older response.
+    func rememberDeliveredLaunchProfile(_ launch: AppActorLaunchProfile) {
+        let request = launch.request
+        guard paymentContext.identityGeneration == launch.identity,
+              let storage = paymentStorage, storage.currentAppUserId == request.appUserId,
+              customerAttributesManager.pendingBucket(appUserId: request.appUserId)?.isEmpty ?? true else { return }
+        let current = customerAttributesManager.effectiveAttributes(appUserId: request.appUserId)
+        guard request.profile.allSatisfy({ current[$0.key] == $0.value }) else { return }
+        storage.setAutomaticProfileContextFingerprint(Self.profileContextFingerprint(request.profile),
+                                                        appUserId: request.appUserId)
     }
 
     /// Stable fingerprint of an automatic device-attribute bucket.
@@ -150,8 +185,8 @@ extension AppActor {
         try await customerAttributesManager.flush(appUserId: appUserId)
     }
 
-    func flushPendingCustomerAttributeWritesForAllUsers() async throws {
-        for appUserId in customerAttributesManager.pendingUserIds() {
+    func flushPendingCustomerAttributeWritesForAllUsers(excluding deferredUserID: String? = nil) async throws {
+        for appUserId in customerAttributesManager.pendingUserIds() where appUserId != deferredUserID {
             do {
                 try await customerAttributesManager.flush(appUserId: appUserId)
             } catch is CancellationError {

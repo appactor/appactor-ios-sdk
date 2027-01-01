@@ -319,7 +319,7 @@ final class CachingCorrectnessTests: XCTestCase {
 
 // MARK: - Identity Change Cache Preservation Tests
 
-private struct CustomerCacheKeychain: AppActorCacheKeychainStore {
+struct CustomerCacheKeychain: AppActorCacheKeychainStore {
     private let key = SymmetricKey(size: .bits256)
     func readKey() -> AppActorCacheKeyReadResult { .found(key) }
     func writeKey(_ key: SymmetricKey) -> AppActorCacheKeyWriteResult { .duplicateItem }

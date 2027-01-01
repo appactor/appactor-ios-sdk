@@ -176,7 +176,11 @@ actor AppActorCustomerManager {
         try await getCustomerInfoWithSource(appUserId: appUserId, forceRefresh: forceRefresh).info
     }
 
-    func getCustomerInfoWithSource(appUserId: String, forceRefresh: Bool = false) async throws -> AppActorCustomerFetchOutcome {
+    func getCustomerInfoWithSource(
+        appUserId: String,
+        forceRefresh: Bool = false,
+        launch: AppActorLaunchProfile? = nil
+    ) async throws -> AppActorCustomerFetchOutcome {
         currentAppUserId = appUserId
         let resource = AppActorCacheResource.customer(appUserId: appUserId)
         // A cancelled caller neither starts nor waits on a fetch (see cancelInFlight()).
@@ -203,7 +207,8 @@ actor AppActorCustomerManager {
                 initialEpoch: startEpoch,
                 client: client,
                 etagManager: etagManager,
-                allowRetry: true
+                allowRetry: true,
+                launch: launch
             )
         }
 
@@ -221,13 +226,27 @@ actor AppActorCustomerManager {
         initialEpoch: UInt64,
         client: any AppActorPaymentClientProtocol,
         etagManager: AppActorETagManager,
-        allowRetry: Bool
+        allowRetry: Bool,
+        launch: AppActorLaunchProfile? = nil
     ) async throws -> AppActorCustomerInfo {
         // Send conditional eTag if we have cached data (even expired).
         // forceRefresh always skips the eTag to guarantee a fresh 200.
         let lastETag = await etagManager.eTag(for: resource, forceRefresh: forceRefresh)
 
-        let (result, metadata) = try await client.fetchCustomer(appUserId: appUserId, eTag: lastETag)
+        let result: AppActorCustomerFetchResult
+        let metadata: ResponseMetadata
+        // Only the initial, unfenced fetch may consume the profile. Retries after a newer
+        // mutation always use the customer GET, never a second identify.
+        if let launch, launch.request.appUserId == appUserId, lastETag == nil,
+           let response = try await client.identifyLaunch(launch.request) {
+            try Task.checkCancellation()
+            if response.profileQueued { await launch.acknowledge() }
+            result = .fresh(response.info, eTag: response.eTag, requestId: response.requestId, signatureVerified: true)
+            metadata = response.metadata
+        } else {
+            try Task.checkCancellation()
+            (result, metadata) = try await client.fetchCustomer(appUserId: appUserId, eTag: lastETag)
+        }
         // Cancelled while the response was on its way: the teardown is deleting this cache.
         try Task.checkCancellation()
 

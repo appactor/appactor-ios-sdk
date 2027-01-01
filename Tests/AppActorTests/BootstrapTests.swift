@@ -64,6 +64,277 @@ final class BootstrapTests: XCTestCase {
         super.tearDown()
     }
 
+    private func prepareLaunch(ack: Bool?, explicitID: String? = nil) {
+        // Keep launch tests independent of simulator Keychain entitlements and previous runs.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let disk = AppActorCacheDiskStore(directory: directory, crypto: .init(keychain: CustomerCacheKeychain()))
+        mockClient.launchHandler = { request in
+            guard let ack else { return nil }
+            return AppActorLaunchResponse(info: AppActorCustomerInfo(appUserId: request.appUserId),
+                                          requestId: "launch", profileQueued: ack,
+                                          metadata: ResponseMetadata(pollTTL: 600), eTag: "launch-validator")
+        }
+        appactor.configureForTesting(
+            config: AppActorPaymentConfiguration(apiKey: "pk_test_launch", appUserId: explicitID),
+            client: mockClient, storage: storage,
+            etagManager: AppActorETagManager(diskStore: disk, responseVerificationEnabled: true),
+            paymentQueueStore: InMemoryPaymentQueueStore()
+        )
+    }
+
+    func testLaunchIdentifyUsesOneVerifiedCustomerResponseAndClearsProfile() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { "TR" }
+        prepareLaunch(ack: true)
+        await appactor.runStartupSequence()
+        let request = try XCTUnwrap(mockClient.launchCalls.first)
+        XCTAssertEqual(mockClient.launchCalls.count, 1)
+        XCTAssertEqual(request.appUserId, appactor.appUserId)
+        XCTAssertEqual(request.profile["$storefrontCountry"], .string("TR"))
+        XCTAssertEqual(request.profile["$sdkVersion"], .string(AppActorSDK.version))
+        XCTAssertNil(request.profile["$email"])
+        XCTAssertEqual(appactor.customerInfo.appUserId, request.appUserId)
+        XCTAssertEqual(appactor.customerInfo.verification, .verified)
+        XCTAssertTrue(mockClient.getCustomerCalls.isEmpty)
+        XCTAssertTrue(mockClient.patchAttributesCalls.isEmpty)
+        XCTAssertEqual(mockClient.getOfferingsCallCount, 1)
+        XCTAssertNotNil(appactor.paymentStorage?.automaticProfileContextFingerprint(appUserId: request.appUserId))
+        try await appactor.collectAutomaticProfileContext()
+        XCTAssertTrue(mockClient.patchAttributesCalls.isEmpty)
+        let cache = try XCTUnwrap(appactor.paymentETagManager)
+        let metadata = await cache.metadata(for: .customer(appUserId: request.appUserId))
+        XCTAssertEqual(metadata?.pollTTL, 600)
+        _ = try await appactor.getCustomerInfo()
+        XCTAssertEqual(mockClient.getCustomerCalls.count, 1)
+        XCTAssertEqual(mockClient.getCustomerCalls.first?.eTag, "launch-validator")
+    }
+
+    func testLaunchIdentifyDefersProfileFlushAfterServerOverload() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { nil }
+        prepareLaunch(ack: true)
+        mockClient.launchHandler = { _ in
+            throw AppActorError.serverError(httpStatus: 503, code: "BUSY", message: nil, details: nil, requestId: nil)
+        }
+        await appactor.runStartupSequence()
+        XCTAssertEqual(mockClient.launchCalls.count, 1)
+        XCTAssertTrue(mockClient.patchAttributesCalls.isEmpty)
+        let user = try XCTUnwrap(appactor.appUserId)
+        XCTAssertNotNil(appactor.customerAttributesManager.pendingBucket(appUserId: user))
+        try await appactor.flushPendingCustomerAttributeWritesForAllUsers()
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+    }
+
+    func testLaunchIdentifyDoesNotReplacePendingReceiptDrain() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { "TR" }
+        prepareLaunch(ack: true)
+        let user = try XCTUnwrap(appactor.appUserId)
+        let queue = try XCTUnwrap(appactor.paymentQueueStore as? InMemoryPaymentQueueStore)
+        queue.upsert(makeQueueItem(appUserId: user, transactionId: "launch_pending"))
+        mockClient.postReceiptHandler = { _ in
+            AppActorReceiptPostResponse(status: "ok", requestId: "receipt")
+        }
+
+        await appactor.runStartupSequence()
+
+        XCTAssertTrue(mockClient.launchCalls.isEmpty)
+        XCTAssertEqual(mockClient.postReceiptCalls.map(\.appUserId), [user])
+        XCTAssertTrue(queue.allItems().isEmpty)
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+    }
+
+    func testLaunchIdentifyFirstReceiptRefreshesQueuedProfileOnlyOnce() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { nil }
+        prepareLaunch(ack: true)
+        await appactor.runStartupSequence()
+        let user = try XCTUnwrap(appactor.appUserId)
+        XCTAssertTrue(mockClient.patchAttributesCalls.isEmpty)
+        await appactor.prepareReceipt(appUserId: user)
+        await appactor.prepareReceipt(appUserId: user)
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+        XCTAssertEqual(mockClient.patchAttributesCalls.first?.appUserId, user)
+    }
+
+    func testSlowStorefrontDoesNotBlockTheCustomerRequest() async {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        let (gate, signal) = AsyncStream<Void>.makeStream()
+        appactor.paymentContext.storefrontCountryProvider = {
+            for await _ in gate {}
+            return "TR"
+        }
+        let fetched = expectation(description: "customer GET before storefront resolution")
+        mockClient.getCustomerHandler = { id, _ in
+            fetched.fulfill()
+            return .fresh(AppActorCustomerInfo(appUserId: id), eTag: nil, requestId: nil, signatureVerified: true)
+        }
+        prepareLaunch(ack: true)
+        let task = Task { await appactor.runStartupSequence() }
+        await fulfillment(of: [fetched], timeout: 2)
+        signal.finish()
+        await task.value
+        XCTAssertTrue(mockClient.launchCalls.isEmpty)
+        XCTAssertEqual(mockClient.patchAttributesCalls.first?.request.attributes["$storefrontCountry"], .string("TR"))
+    }
+
+    func testSlowStorefrontDefersPATCHWhenGETWasRateLimited() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        let (gate, signal) = AsyncStream<Void>.makeStream()
+        appactor.paymentContext.storefrontCountryProvider = {
+            for await _ in gate {}
+            return "TR"
+        }
+        prepareLaunch(ack: true)
+        let fetched = expectation(description: "customer GET was rate limited")
+        mockClient.getCustomerHandler = { _, _ in
+            fetched.fulfill()
+            throw AppActorError.serverError(httpStatus: 429, code: "RATE_LIMIT", message: nil, details: nil, requestId: nil)
+        }
+        let task = Task { await appactor.runStartupSequence() }
+        await fulfillment(of: [fetched], timeout: 2)
+        signal.finish()
+        await task.value
+        let user = try XCTUnwrap(appactor.appUserId)
+        XCTAssertTrue(mockClient.launchCalls.isEmpty)
+        XCTAssertTrue(mockClient.patchAttributesCalls.isEmpty)
+        XCTAssertNotNil(appactor.customerAttributesManager.pendingBucket(appUserId: user))
+    }
+
+    func testTransientCustomerFallbackSignalsDeferredProfileEvenWhenCacheAnswers() async throws {
+        prepareLaunch(ack: true)
+        let user = try XCTUnwrap(appactor.appUserId)
+        let manager = try XCTUnwrap(appactor.customerManager)
+        await manager.seedCacheFromMutation(info: AppActorCustomerInfo(appUserId: user),
+                                            eTag: nil, appUserId: user, verified: true)
+        mockClient.getCustomerHandler = { _, _ in
+            throw AppActorError.networkError(URLError(.notConnectedToInternet))
+        }
+        var deferred: String?
+        let info = try await appactor.getCustomerInfo(launch: nil) { deferred = $0 }
+        XCTAssertEqual(info.appUserId, user)
+        XCTAssertEqual(deferred, user)
+    }
+
+    func testLaunchIdentifyNegativeAckUsesNormalProfileQueue() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { nil }
+        prepareLaunch(ack: false)
+        await appactor.runStartupSequence()
+        XCTAssertEqual(mockClient.launchCalls.count, 1)
+        XCTAssertTrue(mockClient.getCustomerCalls.isEmpty)
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+        XCTAssertEqual(mockClient.patchAttributesCalls.first?.request.attributes, mockClient.launchCalls.first?.profile)
+        try await appactor.collectAutomaticProfileContext()
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1, "A successful fallback already delivered this profile")
+    }
+
+    func testLaunchIdentifyUnavailableFallsBackToGETAndPATCH() async {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { nil }
+        prepareLaunch(ack: nil)
+        await appactor.runStartupSequence()
+        XCTAssertEqual(mockClient.launchCalls.count, 1)
+        XCTAssertEqual(mockClient.getCustomerCalls.count, 1)
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+    }
+
+    func testLaunchIdentifySkipsCallerSuppliedAnonymousLookingID() async {
+        prepareLaunch(ack: true, explicitID: "appactor-anon-" + UUID().uuidString.lowercased())
+        await appactor.runStartupSequence()
+        XCTAssertTrue(mockClient.launchCalls.isEmpty)
+        XCTAssertEqual(mockClient.getCustomerCalls.count, 1)
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+    }
+
+    func testLaunchIdentifyLegacyResponseAndMismatchedIdentity() throws {
+        let url = URL(string: "https://example.test/v1/payment/identify")!
+        let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let client = AppActorPaymentClient(baseURL: url, apiKey: "pk_test_launch")
+        let payload = Data(#"{"appUserId":"user","customer":{"entitlements":{}}}"#.utf8)
+        XCTAssertFalse(try XCTUnwrap(client.decodeLaunchResponse(payload, http: http, expectedID: "user")).profileQueued)
+        XCTAssertNil(client.decodeLaunchResponse(payload, http: http, expectedID: "other"))
+    }
+
+    func testLaunchIdentifySkipsReturningAnonymousUser() async {
+        let returning = storage.generateAnonymousAppUserId()
+        prepareLaunch(ack: true)
+        await appactor.runStartupSequence()
+        XCTAssertEqual(appactor.appUserId, returning)
+        XCTAssertTrue(mockClient.launchCalls.isEmpty)
+        XCTAssertEqual(mockClient.getCustomerCalls.first?.appUserId, returning)
+    }
+
+    func testLaunchIdentifyDoesNotBypassIdentityTokenProvider() async {
+        prepareLaunch(ack: true)
+        appactor.setIdentityTokenProvider { _ in "local-test-identity" }
+        await appactor.runStartupSequence()
+        XCTAssertTrue(mockClient.launchCalls.isEmpty)
+        XCTAssertEqual(mockClient.getCustomerCalls.count, 1)
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+    }
+
+    func testLaunchIdentifyAcknowledgementPreservesNewerEditsAndCustomValues() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { "TR" }
+        prepareLaunch(ack: true)
+        let manager = appactor.customerAttributesManager
+        let edit: [String: AppActorAttributeValue] = ["$storefrontCountry": .string("DE"), "membership": .string("gold")]
+        mockClient.launchHandler = { request in
+            XCTAssertEqual(request.profile["$storefrontCountry"], .string("TR"))
+            XCTAssertNil(request.profile["membership"])
+            try manager.enqueueAttributes(appUserId: request.appUserId, attributes: edit)
+            return AppActorLaunchResponse(info: AppActorCustomerInfo(appUserId: request.appUserId),
+                                          requestId: "edit", profileQueued: true, metadata: ResponseMetadata())
+        }
+        await appactor.runStartupSequence()
+        XCTAssertEqual(mockClient.launchCalls.count, 1)
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+        XCTAssertEqual(mockClient.patchAttributesCalls.first?.request.attributes, edit)
+        let user = try XCTUnwrap(appactor.appUserId)
+        XCTAssertNil(appactor.paymentStorage?.automaticProfileContextFingerprint(appUserId: user))
+    }
+
+    func testLaunchIdentifyStaleAckCannotClearPendingProfileAfterIdentityChange() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { nil }
+        prepareLaunch(ack: true)
+        let user = try XCTUnwrap(appactor.appUserId)
+        let snapshot = try await appactor.collectSystemProfileContext(targetAppUserId: user, stageForIdentify: true)
+        let staged = try XCTUnwrap(snapshot)
+        appactor.paymentContext.identityGeneration &+= 1
+        staged.acknowledge()
+        appactor.rememberDeliveredLaunchProfile(staged)
+        XCTAssertEqual(appactor.customerAttributesManager.pendingBucket(appUserId: user)?.attributes, staged.request.profile)
+        XCTAssertNil(appactor.paymentStorage?.automaticProfileContextFingerprint(appUserId: user))
+        XCTAssertNil(appactor.paymentContext.queuedLaunchReceiptOwner)
+    }
+
+    func testLaunchIdentifyDecodesCustomerValidatorsAndPollInterval() throws {
+        let url = URL(string: "https://example.test/v1/payment/identify")!
+        let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                                headerFields: ["ETag": "customer-hash"]))
+        let client = AppActorPaymentClient(baseURL: url, apiKey: "pk_test_launch")
+        let payload = Data(#"{"appUserId":"new","requestId":"r","customer":{"entitlements":{}},"profileQueued":true,"recommendedRefreshSeconds":900}"#.utf8)
+        let decoded = try XCTUnwrap(client.decodeLaunchResponse(payload, http: http, expectedID: "new"))
+        XCTAssertEqual(decoded.info.appUserId, "new")
+        XCTAssertEqual(decoded.requestId, "r")
+        XCTAssertTrue(decoded.profileQueued)
+        XCTAssertEqual(decoded.eTag, "customer-hash")
+        XCTAssertEqual(decoded.metadata.pollTTL, 900)
+    }
+
     // MARK: - Configure awaits bootstrap
 
     func testConfigureAwaitsBootstrapCompletion() async {

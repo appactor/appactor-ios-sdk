@@ -8,6 +8,13 @@ import AppKit
 
 // MARK: - Bootstrap & Startup Sequence
 
+@MainActor
+private final class LaunchPreparation {
+    var profile: AppActorLaunchProfile?
+    var stagedUserID: String?
+    var deferredUserID: String?
+}
+
 extension AppActor {
 
     /// Runs one-time, idempotent launch preparation for `session`.
@@ -60,8 +67,24 @@ extension AppActor {
             await revertLifecycleIfCancelled(session: session)
             return
         }
+        // Resolve Storefront in parallel. Never make a slow StoreKit lookup block customer
+        // refresh: if the payload isn't ready after the receipt drain, use GET + queued PATCH.
+        let preparation = LaunchPreparation()
         if let user = paymentStorage?.currentAppUserId {
-            scheduleAutomaticProfileContextSync(appUserId: user)
+            if paymentClient?.supportsLaunchIdentify == true,
+               paymentContext.identityTokenProvider == nil,
+               integrationContextManager?.freshlyMintedAnonymousBox.get() == user {
+                preparation.stagedUserID = user
+                profileContextSyncTask?.cancel()
+                profileContextSyncTask = Task { [weak self] in
+                    guard let self, self.isSessionCurrent(session), !Task.isCancelled else { return }
+                    preparation.profile = try? await self.collectSystemProfileContext(
+                        targetAppUserId: user, stageForIdentify: true
+                    )
+                }
+            } else {
+                scheduleAutomaticProfileContextSync(appUserId: user)
+            }
         }
 
         // Start Transaction.updates watcher before processing transactions.
@@ -96,7 +119,8 @@ extension AppActor {
         // Run bootstrap: offerings prefetch, unfinished sweep, receipt drain, and customer refresh.
         let customerManager = self.customerManager
         let apiMs = await withTaskCancellationHandler {
-            await self.runBootstrap(verboseBootstrap: verboseBootstrap, session: session, sequenceStart: sequenceStart)
+            await self.runBootstrap(verboseBootstrap: verboseBootstrap, session: session,
+                                    sequenceStart: sequenceStart, preparation: preparation)
         } onCancel: {
             Task { await customerManager?.cancelInFlight() }
         }
@@ -122,7 +146,10 @@ extension AppActor {
 
         await profileContextSyncTask?.value
         guard !Task.isCancelled, isSessionCurrent(session) else { return }
-        try? await flushPendingCustomerAttributeWritesForAllUsers()
+        try? await flushPendingCustomerAttributeWritesForAllUsers(excluding: preparation.deferredUserID)
+
+        guard !Task.isCancelled, isSessionCurrent(session) else { return }
+        if let profile = preparation.profile { rememberDeliveredLaunchProfile(profile) }
 
         // Drain any PurchaseIntents that arrived before bootstrap completed
         if #available(iOS 16.4, macOS 14.4, tvOS 16.4, watchOS 9.4, *) {
@@ -403,7 +430,9 @@ extension AppActor {
 
     /// The bootstrap sequence extracted into a standalone method for use inside
     /// the supervisor TaskGroup. Errors are logged, never thrown.
-    private func runBootstrap(verboseBootstrap: Bool, session: UInt64, sequenceStart: CFAbsoluteTime) async -> Int {
+    private func runBootstrap(
+        verboseBootstrap: Bool, session: UInt64, sequenceStart: CFAbsoluteTime, preparation: LaunchPreparation
+    ) async -> Int {
         let start = CFAbsoluteTimeGetCurrent()
         var stepStart = start
 
@@ -480,6 +509,16 @@ extension AppActor {
             drainObserverConsumed = true
             let drainSummary = await observedProcessor?.drainAllWithSummary(observerId: drainObserverId)
             guard !Task.isCancelled, isSessionCurrent(session) else { return 0 }
+            let launch: AppActorLaunchProfile?
+            if !hadPending, paymentContext.identityTokenProvider == nil,
+               let prepared = preparation.profile,
+               paymentContext.identityGeneration == prepared.identity,
+               paymentStorage?.currentAppUserId == prepared.request.appUserId,
+               integrationContextManager?.freshlyMintedAnonymousBox.get() == prepared.request.appUserId {
+                launch = prepared
+            } else {
+                launch = nil
+            }
             let info: AppActorCustomerInfo
             if let user = paymentStorage?.currentAppUserId,
                let cached = await freshCustomerInfoIfAutoRefreshSkippable(
@@ -491,7 +530,11 @@ extension AppActor {
                 info = cached
                 if customerInfo.appUserId == nil { await setCustomerInfoIfIdentityMatches(cached, expectedAppUserId: user) }
             } else {
-                info = try await getCustomerInfo()
+                info = try await getCustomerInfo(launch: launch) { userID in
+                    // Capture even when Storefront is still resolving, or a cached / offline
+                    // customer hides a transient failure. Never bypass the retry delay via PATCH.
+                    if userID == preparation.stagedUserID { preparation.deferredUserID = userID }
+                }
             }
             if verboseBootstrap {
                 let activeKeys = info.activeEntitlementKeys

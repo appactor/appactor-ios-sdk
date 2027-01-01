@@ -406,6 +406,13 @@ final class AppActorCustomerAttributesManager: @unchecked Sendable {
         }
     }
 
+    func acknowledgeLaunchProfile(_ request: AppActorLaunchRequest) {
+        // removeFlushedAttributes matches both key and value, preserving concurrently queued edits.
+        let epoch = lock.withLock { generation }
+        removeFlushedAttributes(appUserId: request.appUserId, attributes: request.profile,
+                                rejected: false, generation: epoch)
+    }
+
     private func removeFlushedAttributes(
         appUserId: String,
         attributes: [String: AppActorAttributeValue],

@@ -8,6 +8,15 @@ import Foundation
 /// Call tracking uses thread-safe accessors for concurrent tests.
 final class MockPaymentClient: AppActorPaymentClientProtocol, @unchecked Sendable {
 
+    var launchHandler: ((AppActorLaunchRequest) async throws -> AppActorLaunchResponse?)?
+    var supportsLaunchIdentify: Bool { launchHandler != nil }
+    private var _launchCalls: [AppActorLaunchRequest] = []
+    var launchCalls: [AppActorLaunchRequest] { queue.sync { _launchCalls } }
+    func identifyLaunch(_ request: AppActorLaunchRequest) async throws -> AppActorLaunchResponse? {
+        queue.sync { _launchCalls.append(request) }
+        return try await launchHandler?(request)
+    }
+
     // MARK: - Handlers
 
     var loginHandler: ((AppActorLoginRequest) async throws -> AppActorLoginResult)?

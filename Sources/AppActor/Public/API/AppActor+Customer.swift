@@ -22,6 +22,13 @@ extension AppActor {
     /// - Throws: `AppActorError` on network, decode, or server failures.
     @discardableResult
     public func getCustomerInfo() async throws -> AppActorCustomerInfo {
+        try await getCustomerInfo(launch: nil)
+    }
+
+    func getCustomerInfo(
+        launch: AppActorLaunchProfile?,
+        onTransientFailure: ((String) -> Void)? = nil
+    ) async throws -> AppActorCustomerInfo {
         guard paymentLifecycle == .configured else {
             throw AppActorError.notConfigured
         }
@@ -36,7 +43,7 @@ extension AppActor {
         let startMutationGen = paymentContext.customerMutationGeneration
         let startIdentityGen = paymentContext.identityGeneration
         do {
-            let outcome = try await manager.getCustomerInfoWithSource(appUserId: appUserId)
+            let outcome = try await manager.getCustomerInfoWithSource(appUserId: appUserId, launch: launch)
             guard isSessionCurrent(startSession),
                   customerManager === manager,
                   paymentContext.identityGeneration == startIdentityGen,
@@ -44,6 +51,7 @@ extension AppActor {
                 throw AppActorError.stateChangedDuringOperation
             }
             if outcome.fromOfflineCacheFallback {
+                onTransientFailure?(appUserId)
                 if customerInfo.appUserId == appUserId &&
                     (customerInfo.isComputedOffline
                      || (paymentContext.customerInfoSourceUserId == appUserId && paymentContext.customerInfoSource == .mutation)
@@ -125,6 +133,7 @@ extension AppActor {
             await paymentProcessor?.kick()
             return accepted ? resolved.info : (customerInfo.appUserId == appUserId ? customerInfo : resolved.info)
         } catch let appError as AppActorError where appError.isTransient {
+            onTransientFailure?(appUserId)
             // Clear cache timestamp so staleness timer/foreground handler retries immediately
             if customerManager === manager { await invalidateCustomerInfoCache(appUserId: appUserId) }
             if paymentContext.identityGeneration == startIdentityGen,
