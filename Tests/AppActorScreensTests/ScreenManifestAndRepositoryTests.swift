@@ -338,7 +338,9 @@ final class ScreenManifestAndRepositoryTests: XCTestCase {
             session: session,
             storageBaseDirectory: tempDir,
             v1PublicKey: privateKey.publicKey,
-            keyring: [keyId: privateKey.publicKey]
+            keyring: [keyId: privateKey.publicKey],
+            // Keep the preview before its fixed 2027 expiry. Signature time still uses the real clock.
+            nowProvider: { 1_798_761_600 - 60 }
         )
         let resolved = try await repo.resolvePreview(token: "spt1.payload.sig").get()
         XCTAssertEqual(resolved.environment, .preview)
