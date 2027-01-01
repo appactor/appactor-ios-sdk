@@ -319,6 +319,7 @@ final class AppActorPaymentContext {
     var stalenessTimerTask: Task<Void, Never>?
     var offeringsPrefetchTask: Task<Void, Never>?
     var profileContextSyncTask: Task<Void, Never>?
+    var receiptPreparationGeneration: UInt64 = 0
     var queuedLaunchReceipt: (userID: String, keys: Set<String>)?
     var launchCustomerUserID: String?
     var launchCustomerWaiters: [UUID: CheckedContinuation<AppActorCustomerInfo, Error>] = [:]

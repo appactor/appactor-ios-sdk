@@ -63,6 +63,7 @@ extension AppActor {
     ) async throws -> AppActorLaunchProfile? {
         let session = sessionGeneration
         let identity = paymentContext.identityGeneration
+        let receiptGeneration = paymentContext.receiptPreparationGeneration
         let effectiveAppUserId = try targetAppUserId ?? attributesAppUserId()
         func isCurrent() -> Bool {
             isSessionCurrent(session) && paymentContext.identityGeneration == identity &&
@@ -136,6 +137,7 @@ extension AppActor {
             return AppActorLaunchProfile(request: request, identity: identity) { [weak self] in
                 guard let self, !Task.isCancelled, self.isSessionCurrent(session),
                       self.paymentContext.identityGeneration == identity,
+                      self.paymentContext.receiptPreparationGeneration == receiptGeneration,
                       self.paymentStorage?.currentAppUserId == effectiveAppUserId else { return }
                 self.customerAttributesManager.acknowledgeLaunchProfile(request)
                 self.paymentContext.queuedLaunchReceipt = (effectiveAppUserId, Set(request.profile.keys))

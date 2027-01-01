@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.21
+
+- Keep the first receipt’s profile update pending if a launch acknowledgement arrives during receipt preparation. A late acknowledgement no longer schedules an extra update for the next receipt.
+
 ## 0.1.20
 
 - Send the device profile and fetch customer info in one signed request on eligible anonymous first launches. Concurrent customer reads share the startup request.

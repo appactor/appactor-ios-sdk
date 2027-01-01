@@ -25,15 +25,18 @@ extension AppActor {
 
     func prepareReceipt(appUserId: String, timeout: Duration = .milliseconds(2500)) async {
         let manager = customerAttributesManager
-        let profile = paymentStorage?.currentAppUserId == appUserId ? profileContextSyncTask : nil
+        let currentUser = paymentStorage?.currentAppUserId == appUserId
+        // Claim the pending profile before scheduling the flush. A later identify ACK
+        // must neither clear this receipt's fields nor arm another receipt replay.
+        if currentUser { paymentContext.receiptPreparationGeneration &+= 1 }
+        let profile = currentUser ? profileContextSyncTask : nil
         let asa = asaTask
         // A task group would wait for an uncooperative network call even after cancellation.
         // End only this wait on timeout. Shared attribution and flush tasks can still finish.
         let (completion, signal) = AsyncStream<Void>.makeStream()
         // Queue admission is not a PG commit. Use already collected fields before the first
         // receipt, without a second StoreKit lookup. A failed enqueue remains eligible for retry.
-        if let launch = paymentContext.queuedLaunchReceipt, launch.userID == appUserId,
-           paymentStorage?.currentAppUserId == appUserId {
+        if currentUser, let launch = paymentContext.queuedLaunchReceipt, launch.userID == appUserId {
             do {
                 try manager.requeueLaunchFields(appUserId: appUserId, keys: launch.keys)
                 paymentContext.queuedLaunchReceipt = nil

@@ -167,6 +167,41 @@ final class BootstrapTests: XCTestCase {
         XCTAssertEqual(mockClient.patchAttributesCalls.first?.request.attributes, mockClient.launchCalls.first?.profile)
     }
 
+    func testLateLaunchAckDoesNotRepeatFirstReceiptProfile() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { "TR" }
+        prepareLaunch(ack: true)
+        let user = try XCTUnwrap(appactor.appUserId)
+        let profile = try await appactor.collectSystemProfileContext(targetAppUserId: user, stageForIdentify: true)
+        let staged = try XCTUnwrap(profile)
+        await appactor.prepareReceipt(appUserId: user)
+        XCTAssertEqual(mockClient.patchAttributesCalls.first?.request.attributes, staged.request.profile)
+        staged.acknowledge()
+        XCTAssertNil(appactor.paymentContext.queuedLaunchReceipt)
+        await appactor.prepareReceipt(appUserId: user)
+        XCTAssertEqual(mockClient.patchAttributesCalls.count, 1)
+    }
+
+    func testLateLaunchAckPreservesPendingReceiptProfile() async throws {
+        let old = appactor.paymentContext.storefrontCountryProvider
+        defer { appactor.paymentContext.storefrontCountryProvider = old }
+        appactor.paymentContext.storefrontCountryProvider = { "TR" }
+        prepareLaunch(ack: true)
+        let user = try XCTUnwrap(appactor.appUserId)
+        let profile = try await appactor.collectSystemProfileContext(targetAppUserId: user, stageForIdentify: true)
+        let staged = try XCTUnwrap(profile)
+        mockClient.patchAttributesHandler = { _, _ in throw URLError(.notConnectedToInternet) }
+        await appactor.prepareReceipt(appUserId: user)
+        staged.acknowledge()
+        let manager = appactor.customerAttributesManager
+        XCTAssertEqual(manager.pendingBucket(appUserId: user)?.attributes, staged.request.profile)
+        XCTAssertNil(appactor.paymentContext.queuedLaunchReceipt)
+        mockClient.patchAttributesHandler = nil
+        try await manager.flush(appUserId: user)
+        XCTAssertTrue(manager.pendingBucket(appUserId: user)?.isEmpty ?? true)
+    }
+
     func testImmediateCustomerRequestSharesScheduledLaunchThenRefreshesNormally() async throws {
         let old = appactor.paymentContext.storefrontCountryProvider
         defer { appactor.paymentContext.storefrontCountryProvider = old }
