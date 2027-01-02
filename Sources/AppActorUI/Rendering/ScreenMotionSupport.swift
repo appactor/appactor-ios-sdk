@@ -612,7 +612,6 @@ struct ScreenMotionModifier: ViewModifier {
             )
 
             content
-                .modifier(ScreenSequencePartTransformModifier(sourceNode: sourceNode, state: partState))
                 .overlay {
                     if let shimmer {
                         ScreenShimmerOverlay(
@@ -622,10 +621,12 @@ struct ScreenMotionModifier: ViewModifier {
                             isActive: canTick,
                             visibleOpacity: combined.opacity * style.opacity
                         )
+                        .screenSurfaceEffects(style)
                     }
                 }
-                .scaleEffect(x: combined.scaleX, y: combined.scaleY)
-                .rotationEffect(.degrees(combined.rotation))
+                .modifier(ScreenSequencePartTransformModifier(sourceNode: sourceNode, state: partState))
+                .scaleEffect(x: combined.scaleX, y: combined.scaleY, anchor: style.plane.origin)
+                .rotationEffect(.degrees(combined.rotation), anchor: style.plane.origin)
                 .offset(x: combined.offsetX, y: combined.offsetY)
                 .opacity(combined.opacity)
                 .allowsHitTesting(isEntranceInteractive)

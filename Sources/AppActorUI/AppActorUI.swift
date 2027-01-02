@@ -219,6 +219,8 @@ public final class AppActorUI {
     }
 
     /// Preloads a placement manifest and resolved screen pack without acquiring the presentation lock or recording exposure.
+    /// Fonts used by the first two logical pages share the media deadline. Remaining faces warm
+    /// in the background. A missing or slow font never prevents system-font fallback.
     /// - Parameters:
     ///   - placementKey: Placement identifier to evaluate.
     ///   - attributes: Targeting attributes evaluated locally against placement rules.
@@ -556,6 +558,7 @@ public final class AppActorUI {
                     reduceMotion: reduceMotionProvider(),
                     allowInsecureLocalhost: configuration.allowInsecureLocalhost,
                     deadline: ScreenMediaPreloader.remainingBudget(deadline, since: startedAt, mediaStart: mediaStart),
+                    onFont: { [weak session] face in session?.installFont(face) },
                     onContinuationStarted: { task in
                         scheduler.trackHighPriorityTask(token: opToken, task: task)
                     }
@@ -687,6 +690,11 @@ public final class AppActorUI {
                         self?.onEvent?(key, event)
                     }
                 )
+                if !session.fonts.assets.isEmpty {
+                    let cached = await ScreenFontLoader.shared.cachedFaces(session.fonts.assets)
+                    guard canContinuePreview(opToken) else { return .failure(.skipped(reason: "cancelled")) }
+                    for face in cached { session.installFont(face) }
+                }
                 let imageLoader = self.imageLoader
                 let videoCache = self.videoCache
                 let reduceMotion = self.reduceMotionProvider()

@@ -22,6 +22,8 @@ enum ScreenMediaPreloader {
         /// Prefix lengths after collecting the first two logical pages, including shared backgrounds.
         let priorityImageCount: Int
         let priorityVideoCount: Int
+        var fonts: [ScreenFontAsset] = []
+        var priorityFontCount = 0
 
         var entryImageURLs: [URL] {
             firstPaintImageURLs + entrySecondaryImageURLs
@@ -76,6 +78,7 @@ enum ScreenMediaPreloader {
         let secondInEntry = collector.collectNextPage()
         var priorityImageCount = collector.imageURLs.count
         var priorityVideoCount = collector.videoURLs.count
+        var priorityRequests = collector.fontRequests
         collector.drainDeferredCarouselPages()
         let entryImageCount = collector.imageURLs.count
 
@@ -85,18 +88,33 @@ enum ScreenMediaPreloader {
             if needsSecond {
                 priorityImageCount = collector.imageURLs.count
                 priorityVideoCount = collector.videoURLs.count
+                priorityRequests = collector.fontRequests
                 needsSecond = false
             }
             collector.drainDeferredCarouselPages()
         }
 
+        let requests = collector.fontRequests
+        let assets = ScreenFontAsset.referenced(in: flow, families: Set(requests.map(\.family)))
+        var priority = Set<ScreenFontAsset>()
+        var used = Set<ScreenFontAsset>()
+        for request in requests {
+            guard let face = request.best(in: assets) else { continue }
+            used.insert(face)
+            if priorityRequests.contains(request) { priority.insert(face) }
+        }
+        // Keep manifest order within each group. A variable face may serve several pages.
+        let priorityFonts = assets.filter { priority.contains($0) }
+        let laterFonts = assets.filter { used.contains($0) && !priority.contains($0) }
         return FlowMediaPlan(
             firstPaintImageURLs: Array(collector.imageURLs[0..<firstPaintImageCount]),
             entrySecondaryImageURLs: Array(collector.imageURLs[firstPaintImageCount..<entryImageCount]),
             trailingImageURLs: Array(collector.imageURLs[entryImageCount...]),
             videoURLs: collector.videoURLs,
             priorityImageCount: priorityImageCount,
-            priorityVideoCount: priorityVideoCount
+            priorityVideoCount: priorityVideoCount,
+            fonts: priorityFonts + laterFonts,
+            priorityFontCount: priorityFonts.count
         )
     }
 
@@ -108,6 +126,8 @@ enum ScreenMediaPreloader {
         reduceMotion: Bool,
         allowInsecureLocalhost: Bool,
         deadline: TimeInterval?,
+        fontLoader: ScreenFontLoader = .shared,
+        onFont: (@MainActor @Sendable (ScreenFontFace) -> Void)? = nil,
         onContinuationStarted: (@MainActor (Task<Void, Never>) -> Void)? = nil
     ) async -> Task<Void, Never>? {
         let start = AppActorClock.monotonicSeconds()
@@ -124,6 +144,8 @@ enum ScreenMediaPreloader {
             reduceMotion: reduceMotion,
             allowInsecureLocalhost: allowInsecureLocalhost,
             deadline: remainingBudget(deadline, since: start),
+            fontLoader: fontLoader,
+            onFont: onFont,
             onContinuationStarted: onContinuationStarted
         )
     }
@@ -136,16 +158,35 @@ enum ScreenMediaPreloader {
         reduceMotion: Bool,
         allowInsecureLocalhost: Bool,
         deadline: TimeInterval?,
+        fontLoader: ScreenFontLoader = .shared,
+        onFont: (@MainActor @Sendable (ScreenFontFace) -> Void)? = nil,
         onContinuationStarted: (@MainActor (Task<Void, Never>) -> Void)? = nil
     ) async -> Task<Void, Never>? {
         guard !Task.isCancelled else { return nil }
         let start = AppActorClock.monotonicSeconds()
         let plan = extractFlowMedia(from: flow, allowInsecureLocalhost: allowInsecureLocalhost)
         let work = Work(plan, reduceMotion: reduceMotion)
-        guard !work.images.isEmpty || !work.videos.isEmpty else { return nil }
-        let gate = CountdownGate(remaining: work.required)
+        guard !work.images.isEmpty || !work.videos.isEmpty || !plan.fonts.isEmpty else { return nil }
+        // A presentation joining an earlier preload may have no time left in the
+        // shared budget. Install memory hits before racing the deadline.
+        if let onFont, !plan.fonts.isEmpty {
+            for face in await fontLoader.cachedFaces(plan.fonts) { await onFont(face) }
+            guard !Task.isCancelled else { return nil }
+        }
+        let gate = CountdownGate(remaining: work.required + (plan.priorityFontCount > 0 ? 1 : 0))
         let continuationTask = Task<Void, Never>(priority: .userInitiated) {
-            await work.run(imageLoader: imageLoader, videoCache: videoCache, priority: .high, gate: gate)
+            // Wait for first-page fonts within the same deadline as images/videos.
+            // Later faces must never delay the initial screen.
+            async let media: Void = work.run(imageLoader: imageLoader, videoCache: videoCache, priority: .high, gate: gate)
+            if plan.priorityFontCount > 0 {
+                _ = await fontLoader.load(Array(plan.fonts.prefix(plan.priorityFontCount)), onFace: onFont)
+                await gate.signalOne()
+            }
+            if !Task.isCancelled && plan.fonts.count > plan.priorityFontCount {
+                _ = await fontLoader.load(Array(plan.fonts.dropFirst(plan.priorityFontCount)), onFace: onFont)
+            }
+            await media
+            await gate.finishAll()
         }
         await onContinuationStarted?(continuationTask)
 
@@ -184,9 +225,11 @@ enum ScreenMediaPreloader {
         priority: ScreenVideoCache.Priority
     ) async {
         let plan = extractFlowMedia(from: flow, allowInsecureLocalhost: allowInsecureLocalhost)
+        async let fonts = ScreenFontLoader.shared.load(plan.fonts)
         await Work(plan, reduceMotion: reduceMotion).run(
             imageLoader: imageLoader, videoCache: videoCache, priority: priority
         )
+        _ = await fonts
     }
 
     private struct Work: Sendable {
@@ -250,12 +293,12 @@ enum ScreenMediaPreloader {
                     if finished.required { await gate?.signalOne() }
                 }
             }
-            await gate?.finishAll()
         }
     }
 
     private static func collectScreenMedia(from screen: ResolvedScreen, into collector: inout MediaCollector) {
         if let header = screen.header {
+            if let title = header.title?.objectValue { collector.collectNestedObjects(from: title) }
             collector.collectBackgroundMedia(from: header.properties)
             if let leading = header.leading {
                 collector.collect(from: leading)
@@ -351,6 +394,7 @@ enum ScreenMediaPreloader {
         private var deferredItems: ArraySlice<DeferredItem> = []
         var imageURLs: [URL] = []
         var videoURLs: [URL] = []
+        var fontRequests = Set<ScreenFontRequest>()
         private var seenImages: Set<URL> = []
         private var seenVideos: Set<URL> = []
 
@@ -417,15 +461,36 @@ enum ScreenMediaPreloader {
             }
         }
 
-        mutating func collectNestedObjects(from dict: [String: JSONValue], skipping: Set<String> = []) {
+        mutating func collectNestedObjects(
+            from dict: [String: JSONValue], skipping: Set<String> = [], defaultWeight: Int = 400
+        ) {
+            if let family = dict["fontFamily"]?.stringValue {
+                let weight = dict["fontWeight"]?.intValue ?? defaultWeight
+                let italic = dict["italic"]?.boolValue ?? false
+                // RichText uses the base face for metrics and inherits missing span attributes.
+                fontRequests.insert(ScreenFontRequest(family: family, weight: weight, italic: italic))
+                for span in dict["spans"]?.arrayValue ?? [] {
+                    guard let attributes = span.objectValue else { continue }
+                    fontRequests.insert(ScreenFontRequest(
+                        family: family,
+                        weight: attributes["fontWeight"]?.intValue ?? weight,
+                        italic: attributes["italic"]?.boolValue ?? italic
+                    ))
+                }
+            }
+            if let family = dict["titleFontFamily"]?.stringValue {
+                let weight = dict["titleFontWeight"]?.intValue ?? 600
+                fontRequests.insert(ScreenFontRequest(family: family, weight: weight, italic: false))
+            }
             for key in orderedKeys(of: dict) where !skipping.contains(key) {
                 if let value = dict[key] {
-                    collect(from: value)
+                    // Tabs bar.title defaults to semibold.
+                    collect(from: value, defaultWeight: key == "title" ? 600 : 400)
                 }
             }
         }
 
-        private mutating func collect(from value: JSONValue) {
+        private mutating func collect(from value: JSONValue, defaultWeight: Int = 400) {
             switch value {
             case .object(let dict):
                 let type = dict["type"]?.stringValue
@@ -445,7 +510,7 @@ enum ScreenMediaPreloader {
                     collect(from: first)
                     skipping.insert("children")
                 }
-                collectNestedObjects(from: dict, skipping: skipping)
+                collectNestedObjects(from: dict, skipping: skipping, defaultWeight: defaultWeight)
             case .array(let items):
                 for item in items {
                     collect(from: item)

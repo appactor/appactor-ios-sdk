@@ -253,6 +253,7 @@ struct ScreenSurfaceModifier: ViewModifier {
     let sizeBeforePadding: Bool
     let contentAlignment: Alignment
     let applyOffset: Bool
+    let deferEffects: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.screenStretchedHorizontally) private var stretchedHorizontally
@@ -263,12 +264,14 @@ struct ScreenSurfaceModifier: ViewModifier {
         style: ScreenSurfaceStyle,
         sizeBeforePadding: Bool = false,
         contentAlignment: Alignment = .topLeading,
-        applyOffset: Bool = true
+        applyOffset: Bool = true,
+        deferEffects: Bool = false
     ) {
         self.style = style
         self.sizeBeforePadding = sizeBeforePadding
         self.contentAlignment = contentAlignment
         self.applyOffset = applyOffset
+        self.deferEffects = deferEffects
     }
 
     func body(content: Content) -> some View {
@@ -303,13 +306,10 @@ struct ScreenSurfaceModifier: ViewModifier {
             .overlay {
                 if let border = style.border,
                    let borderColor = ScreenStyleParser.resolveColor(border.color, colorScheme: colorScheme) {
-                    shape.strokeBorder(borderColor, lineWidth: border.width)
+                    shape.strokeBorder(borderColor, style: border.pattern.stroke(width: border.width))
                 }
             }
-            .modifier(ScreenRevealModifier(reveal: style.reveal, from: style.revealFrom))
-            .modifier(ScreenTransformModifier(rotation: style.rotation, rotateX: style.rotateX, rotateY: style.rotateY))
-            .modifier(ScreenOpacityModifier(opacity: style.opacity))
-            .modifier(OptionalOffsetModifier(enabled: applyOffset, x: style.offsetX, y: style.offsetY))
+            .screenSurfaceEffects(style, enabled: !deferEffects, applyOffset: applyOffset)
 
         if let testTag = style.testTag, !testTag.isEmpty {
             decorated.accessibilityIdentifier(testTag)
@@ -659,6 +659,7 @@ struct ScreenTransformModifier: ViewModifier {
     let rotation: Double
     let rotateX: Double
     let rotateY: Double
+    let plane: ScreenPlaneTransform
     let alwaysApplyRotateX: Bool
     let alwaysApplyRotateY: Bool
 
@@ -666,9 +667,11 @@ struct ScreenTransformModifier: ViewModifier {
         rotation: Double,
         rotateX: Double,
         rotateY: Double,
+        plane: ScreenPlaneTransform = .init(),
         alwaysApplyRotateX: Bool = false,
         alwaysApplyRotateY: Bool = false
     ) {
+        self.plane = plane
         self.rotation = rotation
         self.rotateX = rotateX
         self.rotateY = rotateY
@@ -696,29 +699,32 @@ struct ScreenTransformModifier: ViewModifier {
     func body(content: Content) -> some View {
         let shouldRotateX = rotateX != 0 || alwaysApplyRotateX
         let shouldRotateY = rotateY != 0 || alwaysApplyRotateY
-        content
-            .modifier(OptionalRotation2DModifier(degrees: rotation))
-            .modifier(OptionalRotation3DModifier(
-                enabled: shouldRotateX,
-                degrees: rotateX,
-                axis: (x: 1, y: 0, z: 0),
-                perspective: Self.defaultPerspective
-            ))
-            .modifier(OptionalRotation3DModifier(
-                enabled: shouldRotateY,
-                degrees: rotateY,
-                axis: (x: 0, y: 1, z: 0),
-                perspective: Self.defaultPerspective
-            ))
+        Group {
+            if plane.skewX == 0 && plane.skewY == 0 {
+                content
+            } else {
+                content.modifier(ScreenShear(plane: plane))
+            }
+        }
+        .modifier(OptionalRotation3DModifier(
+            enabled: shouldRotateY, degrees: rotateY, axis: (x: 0, y: 1, z: 0),
+            perspective: Self.defaultPerspective, anchor: plane.origin
+        ))
+        .modifier(OptionalRotation3DModifier(
+            enabled: shouldRotateX, degrees: rotateX, axis: (x: 1, y: 0, z: 0),
+            perspective: Self.defaultPerspective, anchor: plane.origin
+        ))
+        .modifier(OptionalRotation2DModifier(degrees: rotation, anchor: plane.origin))
     }
 }
 
 private struct OptionalRotation2DModifier: ViewModifier {
     let degrees: Double
+    let anchor: UnitPoint
 
     func body(content: Content) -> some View {
         if degrees != 0 {
-            content.rotationEffect(.degrees(degrees))
+            content.rotationEffect(.degrees(degrees), anchor: anchor)
         } else {
             content
         }
@@ -730,17 +736,18 @@ private struct OptionalRotation3DModifier: ViewModifier {
     let degrees: Double
     let axis: (x: CGFloat, y: CGFloat, z: CGFloat)
     let perspective: CGFloat
+    let anchor: UnitPoint
 
     func body(content: Content) -> some View {
         if enabled {
-            content.rotation3DEffect(.degrees(degrees), axis: axis, perspective: perspective)
+            content.rotation3DEffect(.degrees(degrees), axis: axis, anchor: anchor, perspective: perspective)
         } else {
             content
         }
     }
 }
 
-private struct ScreenRevealModifier: ViewModifier {
+struct ScreenRevealModifier: ViewModifier {
     let reveal: Double
     let from: String
 
@@ -791,17 +798,32 @@ private struct OptionalOffsetModifier: ViewModifier {
 }
 
 extension View {
+    @ViewBuilder
+    func screenSurfaceEffects(_ style: ScreenSurfaceStyle, enabled: Bool = true, applyOffset: Bool = true) -> some View {
+        if enabled {
+            self
+                .modifier(ScreenRevealModifier(reveal: style.reveal, from: style.revealFrom))
+                .modifier(ScreenTransformModifier(rotation: style.rotation, rotateX: style.rotateX, rotateY: style.rotateY, plane: style.plane))
+                .modifier(ScreenOpacityModifier(opacity: style.opacity))
+                .modifier(OptionalOffsetModifier(enabled: applyOffset, x: style.offsetX, y: style.offsetY))
+        } else {
+            self
+        }
+    }
+
     func screenSurface(
         _ style: ScreenSurfaceStyle,
         sizeBeforePadding: Bool = false,
         contentAlignment: Alignment = .topLeading,
-        applyOffset: Bool = true
+        applyOffset: Bool = true,
+        deferEffects: Bool = false
     ) -> some View {
         modifier(ScreenSurfaceModifier(
             style: style,
             sizeBeforePadding: sizeBeforePadding,
             contentAlignment: contentAlignment,
-            applyOffset: applyOffset
+            applyOffset: applyOffset,
+            deferEffects: deferEffects
         ))
     }
 }

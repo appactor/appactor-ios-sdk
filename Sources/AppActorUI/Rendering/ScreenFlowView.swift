@@ -50,6 +50,7 @@ struct ScreenFlowView: View {
         let hasUnderlyingScreen = session.underlyingScreen != nil
         let nestedSheetScreen = hasUnderlyingScreen ? session.activeSheetScreen : nil
         stackContent
+            .task(id: session.id) { await session.loadFonts() }
             .sheet(
                 isPresented: Binding(
                     get: { session.underlyingScreen != nil && session.activeSheetScreen != nil },

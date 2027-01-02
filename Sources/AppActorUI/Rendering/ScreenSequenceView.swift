@@ -206,15 +206,17 @@ struct ScreenSequencePartTransformModifier: ViewModifier {
             let t = ScreenSequenceMath.partTransform(node: sourceNode, state: state)
             let alwaysRotateX = state.values["rotateX"] != nil || (sourceNode.double("rotateX") ?? 0) != 0
             let alwaysRotateY = state.values["rotateY"] != nil || (sourceNode.double("rotateY") ?? 0) != 0
+            let pivot = ScreenPlaneTransform(sourceNode, includeShear: false)
             content
-                .scaleEffect(x: t.scaleX, y: t.scaleY)
                 .modifier(ScreenTransformModifier(
                     rotation: t.rotation,
                     rotateX: t.rotateX,
                     rotateY: t.rotateY,
+                    plane: pivot,
                     alwaysApplyRotateX: alwaysRotateX,
                     alwaysApplyRotateY: alwaysRotateY
                 ))
+                .scaleEffect(x: t.scaleX, y: t.scaleY, anchor: pivot.origin)
                 .offset(x: t.offsetX, y: t.offsetY)
                 .opacity(t.opacity)
                 .allowsHitTesting(t.opacity > 0)

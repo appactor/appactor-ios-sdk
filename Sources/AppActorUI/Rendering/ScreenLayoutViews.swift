@@ -495,13 +495,14 @@ struct ScreenDividerView: View {
         let thickness = CGFloat(max(0.5, node.double("thickness") ?? 1.0))
         let insetLeading = CGFloat(max(0, node.double("insetLeading") ?? 0))
         let insetTrailing = CGFloat(max(0, node.double("insetTrailing") ?? 0))
-        let dashed = node.bool("dashed") ?? false
+        let pattern = ScreenStrokePattern.divider(node)
+        let style = ScreenSurfaceStyle.parse(from: node)
         let color = ScreenStyleParser.resolveColor(node.properties["color"], colorScheme: colorScheme)
             ?? Color.secondary.opacity(0.35)
 
         Group {
-            if dashed {
-                DividerDashedLine(isVertical: isVertical, thickness: thickness, color: color)
+            if pattern != .solid {
+                DividerPatternLine(pattern: pattern, isVertical: isVertical, thickness: thickness, color: color)
             } else if isVertical {
                 Rectangle()
                     .fill(color)
@@ -519,11 +520,15 @@ struct ScreenDividerView: View {
                 ? EdgeInsets(top: insetLeading, leading: 0, bottom: insetTrailing, trailing: 0)
                 : EdgeInsets(top: 0, leading: insetLeading, bottom: 0, trailing: insetTrailing)
         )
+        .modifier(ScreenRevealModifier(reveal: style.reveal, from: style.revealFrom))
+        .modifier(ScreenTransformModifier(rotation: style.rotation, rotateX: style.rotateX,
+                                          rotateY: style.rotateY, plane: style.plane))
         .accessibilityHidden(true)
     }
 }
 
-private struct DividerDashedLine: View {
+private struct DividerPatternLine: View {
+    let pattern: ScreenStrokePattern
     let isVertical: Bool
     let thickness: CGFloat
     let color: Color
@@ -543,7 +548,7 @@ private struct DividerDashedLine: View {
             context.stroke(
                 path,
                 with: .color(color),
-                style: StrokeStyle(lineWidth: thickness, dash: [thickness * 4, thickness * 3])
+                style: pattern.stroke(width: thickness)
             )
         }
         .frame(

@@ -189,7 +189,7 @@ struct ScreenCountdownView: View {
         let style = ScreenSurfaceStyle.parse(from: effectiveNode)
         let baseSize = effectiveNode.double("fontSize").map { CGFloat($0) }
         let textStyle = ScreenTypography.textStyle(from: effectiveNode.string("style"))
-        let weight = ScreenTypography.fontWeight(from: effectiveNode.int("fontWeight"))
+        let weight = effectiveNode.int("fontWeight")
         let family = effectiveNode.string("fontFamily")
         let align = ScreenTypography.textAlignment(from: effectiveNode.string("align"))
         let color = ScreenStyleParser.resolveColor(effectiveNode.properties["color"], colorScheme: colorScheme) ?? .primary
@@ -204,13 +204,13 @@ struct ScreenCountdownView: View {
             textStyle: textStyle,
             dynamicTypeSize: dynamicTypeSize
         ) { scaledSize in
-            let font = ScreenTypography.makeFont(
+            let font = ScreenTypography.resolvedFont(
                 size: baseSize,
                 weight: weight,
                 family: family,
                 design: .default,
                 textStyle: textStyle,
-                scaledSize: baseSize != nil ? scaledSize : nil
+                scaledSize: scaledSize, fonts: session.fonts
             )
 
             let base = Text(digits)

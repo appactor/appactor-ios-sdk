@@ -182,7 +182,7 @@ struct ScreenButtonView: View {
                         .accessibilityHidden(true)
                 }
             }
-            .screenSurface(style, contentAlignment: .center, applyOffset: false)
+            .screenSurface(style, contentAlignment: .center, deferEffects: true)
             .overlay {
                 if canShimmer {
                     ScreenShimmerOverlay(
@@ -194,9 +194,11 @@ struct ScreenButtonView: View {
                 }
             }
             .contentShape(Rectangle())
+            .screenSurfaceEffects(style, applyOffset: false)
         }
         .buttonStyle(
             ScreenPressButtonStyle(
+                origin: style.plane.origin,
                 pressScale: pressScale,
                 isInteractive: isInteractive,
                 reduceMotion: reduceMotion
@@ -280,6 +282,7 @@ struct ScreenButtonView: View {
 }
 
 private struct ScreenPressButtonStyle: ButtonStyle {
+    let origin: UnitPoint
     let pressScale: CGFloat
     let isInteractive: Bool
     let reduceMotion: Bool
@@ -289,7 +292,7 @@ private struct ScreenPressButtonStyle: ButtonStyle {
         let scale = pressed ? max(0.5, min(1.5, pressScale)) : 1.0
         let opacity = pressed ? 0.82 : 1.0
         let view = configuration.label
-            .scaleEffect(scale)
+            .scaleEffect(scale, anchor: origin)
             .opacity(opacity)
         if reduceMotion {
             view

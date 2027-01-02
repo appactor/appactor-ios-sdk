@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.22
+
+- Render Screen Builder layouts with skew, custom transform origins, dashed and dotted borders, wrapping choices and fine-grained font weights.
+- Preload the project fonts needed for the first two pages, cache verified font files and use system fonts while a requested face is unavailable.
+
 ## 0.1.21
 
 - Keep the first receipt’s profile update pending if a launch acknowledgement arrives during receipt preparation. A late acknowledgement no longer schedules an extra update for the next receipt.

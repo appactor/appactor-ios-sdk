@@ -138,7 +138,7 @@ struct ScreenTabsView: View {
 
         let titleSpec = bar?["title"]?.objectValue
         let titleSize = CGFloat(titleSpec?["fontSize"]?.doubleValue ?? 15)
-        let titleWeight = ScreenTypography.fontWeight(from: titleSpec?["fontWeight"]?.intValue ?? 600)
+        let titleWeight = titleSpec?["fontWeight"]?.intValue ?? 600
         let titleFamily = titleSpec?["fontFamily"]?.stringValue
 
         let selectedColor = ScreenStyleParser.resolveColor(bar?["selectedColor"], colorScheme: colorScheme) ?? .primary
@@ -168,13 +168,13 @@ struct ScreenTabsView: View {
             textStyle: .subheadline,
             dynamicTypeSize: dynamicTypeSize
         ) { scaledTitleSize in
-            let titleFont = ScreenTypography.makeFont(
+            let titleFont = ScreenTypography.resolvedFont(
                 size: titleSize,
                 weight: titleWeight,
                 family: titleFamily,
                 design: .default,
                 textStyle: .subheadline,
-                scaledSize: scaledTitleSize
+                scaledSize: scaledTitleSize, fonts: session.fonts
             )
             HStack(spacing: 0) {
                 ForEach(Array(tabs.enumerated()), id: \.offset) { index, tab in
@@ -382,7 +382,7 @@ enum ScreenAccordionStyleResolver {
             let openBorder = node.properties["openBorderColor"].flatMap { $0 == .null ? nil : $0 }
             if openBg != nil || openBorder != nil {
                 let nextBg = openBg.map { ScreenBackgroundSpec(color: $0, gradient: nil, image: nil) }
-                let nextBorder = openBorder.map { ScreenBorderStyle(width: baseStyle.border?.width ?? 1, color: $0) }
+                let nextBorder = openBorder.map { ScreenBorderStyle(width: baseStyle.border?.width ?? 1, color: $0, pattern: baseStyle.border?.pattern ?? .solid) }
                 effectiveStyle = baseStyle.overriding(
                     background: nextBg,
                     replaceBackground: openBg != nil,
@@ -515,7 +515,7 @@ struct ScreenAccordionView: View {
     ) -> some View {
         if resolved.hasCustomTitleFont {
             let textStyle = ScreenTypography.textStyle(from: resolved.titleFont ?? "headline")
-            let weight = resolved.titleFontWeight.map(ScreenTypography.fontWeight(from:)) ?? .semibold
+            let weight = resolved.titleFontWeight ?? 600
             let baseSize = resolved.titleFontSize
             DynamicTypeScaledTextWrapper(
                 baseSize: baseSize ?? 17,
@@ -525,13 +525,13 @@ struct ScreenAccordionView: View {
             ) { scaledSize in
                 Text(title)
                     .font(
-                        ScreenTypography.makeFont(
+                        ScreenTypography.resolvedFont(
                             size: baseSize,
                             weight: weight,
                             family: resolved.titleFontFamily,
                             design: .default,
                             textStyle: textStyle,
-                            scaledSize: baseSize != nil ? scaledSize : nil
+                            scaledSize: scaledSize, fonts: session.fonts
                         )
                     )
                     .foregroundColor(color)

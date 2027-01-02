@@ -206,51 +206,43 @@ struct ScreenChoiceGroupView: View {
         maxSelected: Int?,
         stateVar: String?
     ) -> some View {
-        if columns > 1 {
-            ScreenGridTrackLayout(
-                columns: columns,
-                rowSpacing: spacing,
-                columnSpacing: spacing,
-                crossAxisAlignment: "start",
-                layoutDirection: layoutDirection
-            ) {
-                renderOptions(
-                    children: children,
-                    groupName: groupName,
-                    selectMode: selectMode,
-                    selectionMode: selectionMode,
-                    options: options,
-                    defaults: defaults,
-                    selectedValues: selectedValues,
-                    isFull: isFull,
-                    groupEnabled: groupEnabled,
-                    maxSelected: maxSelected,
-                    stateVar: stateVar
-                )
-            }
-        } else {
-            FlexStackLayout(
-                axis: .vertical,
-                spacing: spacing,
-                mainAxisAlignment: "start",
-                crossAxisAlignment: "start",
-                layoutDirection: layoutDirection
-            ) {
-                renderOptions(
-                    children: children,
-                    groupName: groupName,
-                    selectMode: selectMode,
-                    selectionMode: selectionMode,
-                    options: options,
-                    defaults: defaults,
-                    selectedValues: selectedValues,
-                    isFull: isFull,
-                    groupEnabled: groupEnabled,
-                    maxSelected: maxSelected,
-                    stateVar: stateVar
-                )
-            }
+        let wraps = node.bool("wrap") == true
+        let layout = choiceLayout(wraps: wraps, columns: columns, spacing: spacing)
+        layout {
+            renderOptions(
+                children: children,
+                groupName: groupName,
+                selectMode: selectMode,
+                selectionMode: selectionMode,
+                options: options,
+                defaults: defaults,
+                selectedValues: selectedValues,
+                isFull: isFull,
+                groupEnabled: groupEnabled,
+                maxSelected: maxSelected,
+                stateVar: stateVar
+            )
         }
+    }
+
+    private func choiceLayout(wraps: Bool, columns: Int, spacing: CGFloat) -> AnyLayout {
+        if wraps {
+            return AnyLayout(ScreenWrapLayout(
+                spacing: spacing, runSpacing: spacing,
+                alignment: node.string("wrapAlignment") ?? "start",
+                crossAxisAlignment: "start", layoutDirection: layoutDirection
+            ))
+        }
+        if columns > 1 {
+            return AnyLayout(ScreenGridTrackLayout(
+                columns: columns, rowSpacing: spacing, columnSpacing: spacing,
+                crossAxisAlignment: "start", layoutDirection: layoutDirection
+            ))
+        }
+        return AnyLayout(FlexStackLayout(
+            axis: .vertical, spacing: spacing, mainAxisAlignment: "start",
+            crossAxisAlignment: "start", layoutDirection: layoutDirection
+        ))
     }
 
     @ViewBuilder
@@ -288,6 +280,8 @@ struct ScreenChoiceGroupView: View {
                     screenId: screenId,
                     path: "\(path)[\(idx)]"
                 )
+                .transformEnvironment(\.screenStretchedHorizontally) { if node.bool("wrap") == true { $0 = false } }
+                .transformEnvironment(\.screenStretchedVertically) { if node.bool("wrap") == true { $0 = false } }
                 .layoutValue(key: FlexChildLayoutValueKey.self, value: flexValue)
             } else {
                 ScreenNodeRenderer(

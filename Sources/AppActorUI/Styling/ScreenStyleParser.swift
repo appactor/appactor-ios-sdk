@@ -193,14 +193,18 @@ struct ScreenCornerRadii: Sendable, Equatable {
 struct ScreenBorderStyle: Sendable, Equatable {
     let width: CGFloat
     let color: JSONValue?
+    var pattern: ScreenStrokePattern = .solid
 
     static func parse(from properties: [String: JSONValue]) -> ScreenBorderStyle? {
         if let obj = properties["border"]?.objectValue,
            let width = obj["width"]?.doubleValue, width > 0 {
-            return ScreenBorderStyle(width: CGFloat(width), color: obj["color"])
+            let name = obj["style"]?.stringValue ?? properties["borderStyle"]?.stringValue
+            return ScreenBorderStyle(width: CGFloat(width), color: obj["color"],
+                                     pattern: name.flatMap(ScreenStrokePattern.init(rawValue:)) ?? .solid)
         }
         if let width = properties["borderWidth"]?.doubleValue, width > 0 {
-            return ScreenBorderStyle(width: CGFloat(width), color: properties["borderColor"])
+            return ScreenBorderStyle(width: CGFloat(width), color: properties["borderColor"],
+                                     pattern: properties["borderStyle"]?.stringValue.flatMap(ScreenStrokePattern.init(rawValue:)) ?? .solid)
         }
         return nil
     }
@@ -475,6 +479,7 @@ struct ScreenSurfaceStyle: Sendable, Equatable {
     let offsetY: CGFloat
     let rotation: Double
     let rotateX: Double
+    let plane: ScreenPlaneTransform
     let rotateY: Double
     let reveal: Double
     let revealFrom: String
@@ -511,6 +516,7 @@ struct ScreenSurfaceStyle: Sendable, Equatable {
             offsetY: CGFloat(offset?["y"]?.doubleValue ?? props["offsetY"]?.doubleValue ?? 0),
             rotation: props["rotation"]?.doubleValue ?? 0,
             rotateX: props["rotateX"]?.doubleValue ?? 0,
+            plane: ScreenPlaneTransform(node),
             rotateY: props["rotateY"]?.doubleValue ?? 0,
             reveal: max(0, min(1, props["reveal"]?.doubleValue ?? 1.0)),
             revealFrom: props["revealFrom"]?.stringValue ?? "leading",
@@ -560,6 +566,7 @@ struct ScreenSurfaceStyle: Sendable, Equatable {
             offsetY: offsetY,
             rotation: rotation,
             rotateX: rotateX,
+            plane: plane,
             rotateY: rotateY,
             reveal: reveal,
             revealFrom: revealFrom,

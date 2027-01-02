@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreGraphics
+import CoreText
 import AppActorScreens
 #if canImport(UIKit)
 import UIKit
@@ -219,19 +220,41 @@ enum ScreenTypography {
         }
     }
 
-    static func fontWeight(from raw: Int?) -> Font.Weight {
-        guard let raw else { return .regular }
-        switch raw {
-        case ..<200: return .ultraLight
-        case 200..<300: return .thin
-        case 300..<400: return .light
-        case 400..<500: return .regular
-        case 500..<600: return .medium
-        case 600..<700: return .semibold
-        case 700..<800: return .bold
-        case 800..<900: return .heavy
-        default: return .black
+    // Native weight coordinates are not evenly spaced. Interpolate between the
+    // platform's actual named weights, and reserve the extremes for 1 and 1000.
+    static func nativeWeight(_ weight: Int?) -> CGFloat {
+        let value = min(1000, max(1, weight ?? 400))
+        let stops: [CGFloat] = [-1, -0.8, -0.6, -0.4, 0, 0.23, 0.3, 0.4, 0.56, 0.62, 1]
+        let i = min(9, value / 100)
+        return stops[i] + (stops[i + 1] - stops[i]) * CGFloat(value - i * 100) / 100
+    }
+
+    private static func namedWeight(_ weight: Int) -> Font.Weight {
+        let weights: [Font.Weight] = [.ultraLight, .thin, .light, .regular, .medium, .semibold, .bold, .heavy, .black]
+        return weights[min(8, max(0, (weight + 50) / 100 - 1))]
+    }
+
+    static func resolvedFont(
+        size: CGFloat?, weight: Int?, family: String?, design: Font.Design, textStyle: Font.TextStyle,
+        scaledSize: CGFloat, fonts: ScreenFontSet, italic: Bool = false
+    ) -> Font {
+        let value = min(1000, max(1, weight ?? 400))
+        if let family, let face = fonts.match(family, weight: value, italic: italic) {
+            let font = Font(face.font(size: scaledSize, weight: value))
+            return italic && !face.asset.italic ? font.italic() : font
         }
+        let local = family.flatMap { fonts.contains($0) ? nil : $0 }
+        let font: Font
+        if let family = local, !family.isEmpty, let bundled = NativeFont(name: family, size: scaledSize),
+           let range = ScreenFontFace.weightRange(bundled as CTFont) {
+            font = Font(ScreenFontFace.variableFont(bundled as CTFont, weights: range, size: scaledSize, weight: value))
+        } else if local?.isEmpty == false || (value.isMultiple(of: 100) && value <= 900) {
+            font = makeFont(size: size, weight: namedWeight(value), family: local, design: design,
+                            textStyle: textStyle, scaledSize: size == nil ? nil : scaledSize)
+        } else {
+            font = Font(systemFont(size: scaledSize, weight: value, design: design))
+        }
+        return italic ? font.italic() : font
     }
 
     static func textStyle(from raw: String?) -> Font.TextStyle {
@@ -336,87 +359,54 @@ enum ScreenTypography {
         return LinearGradient(colors: colors, startPoint: start, endPoint: end)
     }
 
+    #if canImport(UIKit)
+    private typealias NativeFont = UIFont
+    #else
+    private typealias NativeFont = NSFont
+    #endif
+
+    private static func systemFont(size: CGFloat, weight: Int?, design: Font.Design) -> CTFont {
+        let base = NativeFont.systemFont(ofSize: size, weight: .init(rawValue: nativeWeight(weight)))
+        let descriptor = base.fontDescriptor
+        let custom: NativeFont?
+        switch design {
+        case .rounded: custom = descriptor.withDesign(.rounded).flatMap { NativeFont(descriptor: $0, size: size) }
+        case .serif: custom = descriptor.withDesign(.serif).flatMap { NativeFont(descriptor: $0, size: size) }
+        case .monospaced: custom = descriptor.withDesign(.monospaced).flatMap { NativeFont(descriptor: $0, size: size) }
+        default: custom = nil
+        }
+        return (custom ?? base) as CTFont
+    }
+
     static func naturalLineHeight(
         scaledFontSize: CGFloat,
         weight: Int? = nil,
         family: String? = nil,
-        design: Font.Design = .default
+        design: Font.Design = .default,
+        fonts: ScreenFontSet = .empty,
+        italic: Bool = false
     ) -> CGFloat {
         let size = max(1, scaledFontSize.isFinite ? scaledFontSize : 17)
+        let value = min(1000, max(1, weight ?? 400))
+        let font: NativeFont
+        if let family, let face = fonts.match(family, weight: value, italic: italic) {
+            font = face.font(size: size, weight: value) as NativeFont
+        } else if let family, !family.isEmpty, !fonts.contains(family), let local = NativeFont(name: family, size: size) {
+            if let range = ScreenFontFace.weightRange(local as CTFont) {
+                font = ScreenFontFace.variableFont(local as CTFont, weights: range, size: size, weight: value) as NativeFont
+            } else {
+                font = local
+            }
+        } else {
+            font = systemFont(size: size, weight: weight, design: design) as NativeFont
+        }
         #if canImport(UIKit)
-        if let family, !family.isEmpty, let custom = UIFont(name: family, size: size), custom.lineHeight > 0 {
-            return custom.lineHeight
-        }
-        let base = UIFont.systemFont(ofSize: size, weight: uiFontWeight(from: weight))
-        let descriptor: UIFontDescriptor
-        switch design {
-        case .rounded:
-            descriptor = base.fontDescriptor.withDesign(.rounded) ?? base.fontDescriptor
-        case .serif:
-            descriptor = base.fontDescriptor.withDesign(.serif) ?? base.fontDescriptor
-        case .monospaced:
-            descriptor = base.fontDescriptor.withDesign(.monospaced) ?? base.fontDescriptor
-        default:
-            descriptor = base.fontDescriptor
-        }
-        let font = UIFont(descriptor: descriptor, size: size)
-        return font.lineHeight > 0 ? font.lineHeight : size * 1.2
-        #elseif canImport(AppKit)
-        if let family, !family.isEmpty, let custom = NSFont(name: family, size: size) {
-            let lineHeight = custom.ascender - custom.descender + custom.leading
-            if lineHeight > 0 { return lineHeight }
-        }
-        let base = NSFont.systemFont(ofSize: size, weight: nsFontWeight(from: weight))
-        let descriptor: NSFontDescriptor
-        switch design {
-        case .rounded:
-            descriptor = base.fontDescriptor.withDesign(.rounded) ?? base.fontDescriptor
-        case .serif:
-            descriptor = base.fontDescriptor.withDesign(.serif) ?? base.fontDescriptor
-        case .monospaced:
-            descriptor = base.fontDescriptor.withDesign(.monospaced) ?? base.fontDescriptor
-        default:
-            descriptor = base.fontDescriptor
-        }
-        let font = NSFont(descriptor: descriptor, size: size) ?? base
-        let lineHeight = font.ascender - font.descender + font.leading
-        return lineHeight > 0 ? lineHeight : size * 1.2
+        let height = font.lineHeight
         #else
-        return size * 1.2
+        let height = font.ascender - font.descender + font.leading
         #endif
+        return height > 0 ? height : size * 1.2
     }
-
-    #if canImport(UIKit)
-    private static func uiFontWeight(from raw: Int?) -> UIFont.Weight {
-        guard let raw else { return .regular }
-        switch raw {
-        case ..<200: return .ultraLight
-        case 200..<300: return .thin
-        case 300..<400: return .light
-        case 400..<500: return .regular
-        case 500..<600: return .medium
-        case 600..<700: return .semibold
-        case 700..<800: return .bold
-        case 800..<900: return .heavy
-        default: return .black
-        }
-    }
-    #elseif canImport(AppKit)
-    private static func nsFontWeight(from raw: Int?) -> NSFont.Weight {
-        guard let raw else { return .regular }
-        switch raw {
-        case ..<200: return .ultraLight
-        case 200..<300: return .thin
-        case 300..<400: return .light
-        case 400..<500: return .regular
-        case 500..<600: return .medium
-        case 600..<700: return .semibold
-        case 700..<800: return .bold
-        case 800..<900: return .heavy
-        default: return .black
-        }
-    }
-    #endif
 
     static func lineSpacing(
         scaledFontSize: CGFloat,
@@ -425,13 +415,15 @@ enum ScreenTypography {
         baseFontSize: CGFloat? = nil,
         weight: Int? = nil,
         family: String? = nil,
-        design: Font.Design = .default
+        design: Font.Design = .default,
+        fonts: ScreenFontSet = .empty,
+        italic: Bool = false
     ) -> CGFloat {
         let natural = naturalLineHeight(
             scaledFontSize: scaledFontSize,
             weight: weight,
             family: family,
-            design: design
+            design: design, fonts: fonts, italic: italic
         )
         if let lineHeight, lineHeight > 0 {
             let scaleFactor = (baseFontSize.map { $0 > 0 ? scaledFontSize / $0 : 1.0 }) ?? 1.0
@@ -450,13 +442,15 @@ enum ScreenTypography {
         baseFontSize: CGFloat? = nil,
         weight: Int? = nil,
         family: String? = nil,
-        design: Font.Design = .default
+        design: Font.Design = .default,
+        fonts: ScreenFontSet = .empty,
+        italic: Bool = false
     ) -> CGFloat {
         let natural = naturalLineHeight(
             scaledFontSize: scaledFontSize,
             weight: weight,
             family: family,
-            design: design
+            design: design, fonts: fonts, italic: italic
         )
         let spacing = lineSpacing(
             scaledFontSize: scaledFontSize,
@@ -465,7 +459,7 @@ enum ScreenTypography {
             baseFontSize: baseFontSize,
             weight: weight,
             family: family,
-            design: design
+            design: design, fonts: fonts, italic: italic
         )
         return natural + spacing
     }
@@ -507,7 +501,7 @@ struct ScreenTextView: View {
             let style = ScreenSurfaceStyle.parse(from: node)
             let baseSize = node.double("fontSize").map { CGFloat($0) }
             let textStyle = ScreenTypography.textStyle(from: node.string("style"))
-            let weight = ScreenTypography.fontWeight(from: node.int("fontWeight"))
+            let weight = node.int("fontWeight")
             let design = ScreenTypography.fontDesign(from: node.string("fontDesign"))
             let family = node.string("fontFamily")
             let align = ScreenTypography.textAlignment(from: node.string("align"))
@@ -530,13 +524,13 @@ struct ScreenTextView: View {
                 textStyle: textStyle,
                 dynamicTypeSize: dynamicTypeSize
             ) { scaledSize in
-                let font = ScreenTypography.makeFont(
+                let font = ScreenTypography.resolvedFont(
                     size: baseSize,
                     weight: weight,
                     family: family,
                     design: design,
                     textStyle: textStyle,
-                    scaledSize: baseSize != nil ? scaledSize : nil
+                    scaledSize: scaledSize, fonts: session.fonts, italic: italic
                 )
                 let spacing = ScreenTypography.lineSpacing(
                     scaledFontSize: scaledSize,
@@ -545,7 +539,7 @@ struct ScreenTextView: View {
                     baseFontSize: referenceBaseSize,
                     weight: node.int("fontWeight"),
                     family: family,
-                    design: design
+                    design: design, fonts: session.fonts, italic: italic
                 )
                 let boxLineHeight = ScreenTypography.effectiveLineHeight(
                     scaledFontSize: scaledSize,
@@ -554,14 +548,13 @@ struct ScreenTextView: View {
                     baseFontSize: referenceBaseSize,
                     weight: node.int("fontWeight"),
                     family: family,
-                    design: design
+                    design: design, fonts: session.fonts, italic: italic
                 )
 
                 let textView = Self.buildStyledText(
                     resolvedText,
                     font: font,
                     tracking: tracking,
-                    italic: italic,
                     decoration: decoration,
                     tabular: tabular
                 )
@@ -612,14 +605,12 @@ struct ScreenTextView: View {
         _ value: String,
         font: Font,
         tracking: CGFloat,
-        italic: Bool,
         decoration: String,
         tabular: Bool
     ) -> Text {
         var textView = Text(value)
             .font(font)
             .tracking(tracking)
-        if italic { textView = textView.italic() }
         if decoration == "underline" { textView = textView.underline() }
         if decoration == "strikethrough" { textView = textView.strikethrough() }
         if tabular { textView = textView.monospacedDigit() }
@@ -713,7 +704,7 @@ struct ScreenRichTextView: View {
                     baseItalic: baseItalic,
                     baseColor: baseColor,
                     colorScheme: colorScheme,
-                    tabular: tabular
+                    tabular: tabular, fonts: session.fonts
                 )
                 let linkTintColor = Self.resolvedLinkTintColor(
                     spans: spans,
@@ -728,7 +719,7 @@ struct ScreenRichTextView: View {
                     baseFontSize: referenceBaseSize,
                     weight: baseWeight,
                     family: family,
-                    design: design
+                    design: design, fonts: session.fonts, italic: baseItalic
                 )
                 let boxLineHeight = Self.resolvedBoxLineHeight(
                     spans: spans,
@@ -741,7 +732,7 @@ struct ScreenRichTextView: View {
                     textStyle: textStyle,
                     lineHeight: lineHeight,
                     lineHeightMultiplier: lineHeightMultiplier,
-                    spacing: spacing
+                    spacing: spacing, fonts: session.fonts, baseItalic: baseItalic
                 )
 
                 let baseText = Self.buildRichTextBase(attributed, tracking: tracking, tabular: tabular)
@@ -837,7 +828,9 @@ struct ScreenRichTextView: View {
         textStyle: Font.TextStyle = .body,
         lineHeight: CGFloat?,
         lineHeightMultiplier: CGFloat?,
-        spacing: CGFloat? = nil
+        spacing: CGFloat? = nil,
+        fonts: ScreenFontSet = .empty,
+        baseItalic: Bool = false
     ) -> CGFloat {
         let referenceBaseSize = baseSize ?? ScreenTypography.defaultBasePointSize(for: textStyle)
         let resolvedSpacing = spacing ?? ScreenTypography.lineSpacing(
@@ -847,13 +840,13 @@ struct ScreenRichTextView: View {
             baseFontSize: referenceBaseSize,
             weight: baseWeight,
             family: family,
-            design: design
+            design: design, fonts: fonts, italic: baseItalic
         )
         let baseEffectiveLineHeight = ScreenTypography.naturalLineHeight(
             scaledFontSize: scaledBaseSize,
             weight: baseWeight,
             family: family,
-            design: design
+            design: design, fonts: fonts, italic: baseItalic
         ) + resolvedSpacing
         let maxSpanNaturalLineHeight = spans.reduce(CGFloat(0)) { currentMax, span in
             let rawSpanSize = span.fontSize.map { CGFloat($0) }
@@ -867,7 +860,7 @@ struct ScreenRichTextView: View {
                 scaledFontSize: effectiveSpanSize,
                 weight: span.fontWeight ?? baseWeight,
                 family: family,
-                design: design
+                design: design, fonts: fonts, italic: span.italic ?? baseItalic
             )
             return max(currentMax, spanNatural)
         }
@@ -899,12 +892,13 @@ struct ScreenRichTextView: View {
         baseItalic: Bool,
         baseColor: Color,
         colorScheme: ColorScheme,
-        tabular: Bool = false
+        tabular: Bool = false,
+        fonts: ScreenFontSet = .empty
     ) -> AttributedString {
         var combined = AttributedString()
         for span in spans {
             var part = AttributedString(span.text)
-            let spanWeight = ScreenTypography.fontWeight(from: span.fontWeight ?? baseWeight)
+            let spanWeight = span.fontWeight ?? baseWeight
             let rawSpanSize = span.fontSize.map { CGFloat($0) }
             let scaledSpanSize = Self.resolvedScaledSpanSize(
                 rawSpanSize: rawSpanSize,
@@ -912,17 +906,15 @@ struct ScreenRichTextView: View {
                 scaledBaseSize: scaledBaseSize,
                 scaleFactor: scaleFactor
             )
-            var font = ScreenTypography.makeFont(
+            var font = ScreenTypography.resolvedFont(
                 size: rawSpanSize ?? baseSize,
                 weight: spanWeight,
                 family: family,
                 design: design,
                 textStyle: textStyle,
-                scaledSize: scaledSpanSize
+                scaledSize: scaledSpanSize ?? scaledBaseSize,
+                fonts: fonts, italic: span.italic ?? baseItalic
             )
-            if span.italic ?? baseItalic {
-                font = font.italic()
-            }
             if tabular {
                 font = font.monospacedDigit()
             }

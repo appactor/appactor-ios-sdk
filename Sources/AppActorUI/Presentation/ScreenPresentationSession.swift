@@ -11,6 +11,23 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
     let id: String
     let placementKey: String?
     let flow: ResolvedFlow
+    @Published private(set) var fonts: ScreenFontSet
+
+    func loadFonts() async {
+        guard !fonts.assets.isEmpty, fonts.faces.count < fonts.assets.count, !isDismissed else { return }
+        let loaded = Set(fonts.faces.map(\.asset))
+        let missing = fonts.assets.filter { !loaded.contains($0) }
+        _ = await ScreenFontLoader.shared.load(missing) { [weak self] face in
+            self?.installFont(face)
+        }
+    }
+
+    func installFont(_ face: ScreenFontFace) {
+        guard !Task.isCancelled, !isDismissed, fonts.assets.contains(face.asset),
+              !fonts.faces.contains(where: { $0.asset == face.asset }) else { return }
+        fonts.faces.append(face)
+    }
+
     let answerCatalog: [String: ScreenAnswerCatalogEntry]
     let preparedPresentation: PreparedPresentation?
     let stateStore: FlowStateStore
@@ -199,6 +216,7 @@ final class ScreenPresentationSession: ObservableObject, Identifiable {
         self.id = preparedPresentation?.presentationId ?? UUID().uuidString
         self.placementKey = placementKey
         self.flow = flow
+        self.fonts = ScreenFontSet(assets: ScreenFontAsset.used(in: flow))
         self.answerCatalog = ScreenAnswerCatalog.build(from: flow.screens)
         self.preparedPresentation = preparedPresentation
         self.navigationState = navState

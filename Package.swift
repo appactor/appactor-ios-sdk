@@ -69,7 +69,8 @@ let package = Package(
             name: "AppActorUITests",
             dependencies: ["AppActorUI", "AppActorScreens", "AppActor"],
             path: "Tests/AppActorUITests",
-            exclude: ["Fixtures"]
+            exclude: ["Fixtures"],
+            resources: [.copy("FontFixtures")]
         )
     ]
 )

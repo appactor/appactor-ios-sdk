@@ -80,7 +80,7 @@ struct ScreenTextFieldView: View {
         let placeholderColor = ScreenStyleParser.resolveColor(node.properties["placeholderColor"], colorScheme: colorScheme) ?? Color.secondary.opacity(0.6)
         let baseSize = node.double("fontSize").map { CGFloat($0) }
         let textStyle = ScreenTypography.textStyle(from: node.string("style"))
-        let weight = ScreenTypography.fontWeight(from: node.int("fontWeight"))
+        let weight = node.int("fontWeight")
         let family = node.string("fontFamily")
 
         let binding = Binding<String>(
@@ -102,13 +102,13 @@ struct ScreenTextFieldView: View {
                 textStyle: textStyle,
                 dynamicTypeSize: dynamicTypeSize
             ) { scaledSize in
-                let font = ScreenTypography.makeFont(
+                let font = ScreenTypography.resolvedFont(
                     size: baseSize,
                     weight: weight,
                     family: family,
                     design: .default,
                     textStyle: textStyle,
-                    scaledSize: baseSize != nil ? scaledSize : nil
+                    scaledSize: scaledSize, fonts: session.fonts
                 )
                 fieldControl(
                     binding: binding,
